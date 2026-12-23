@@ -14,10 +14,26 @@ redis.on('error', (err) => {
  * Factory for BullMQ connections.
  * BullMQ requires `maxRetriesPerRequest: null` for blocking worker commands.
  */
-export function createBullMQConnection() {
-  return new Redis(env.REDIS_URL, {
+export function createBullMQConnection(label = 'bullmq') {
+  const client = new Redis(env.REDIS_URL, {
     maxRetriesPerRequest: null,
+    retryStrategy: (times) => Math.min(times * 200, 5_000),
   });
+
+  client.on('error', (err) => {
+    console.error(`Redis client error (${label}):`, err.message);
+  });
+
+  return client;
+}
+
+export async function closeRedisClient(client) {
+  if (!client || client.status === 'end') return;
+  if (client.status === 'ready') {
+    await client.quit();
+  } else {
+    client.disconnect();
+  }
 }
 
 export async function checkRedis() {
@@ -36,10 +52,5 @@ export async function checkRedis() {
 }
 
 export async function closeRedis() {
-  if (redis.status === 'end') return;
-  if (redis.status === 'ready') {
-    await redis.quit();
-  } else {
-    redis.disconnect();
-  }
+  await closeRedisClient(redis);
 }

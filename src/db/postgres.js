@@ -3,8 +3,11 @@ import { env } from '../config/env.js';
 
 const { Pool } = pg;
 
+// pg.Pool is lazy and does not connect or poll while idle, allowing Neon to scale to zero.
 export const pool = new Pool({
   connectionString: env.DATABASE_URL,
+  idleTimeoutMillis: 15_000,
+  connectionTimeoutMillis: 10_000,
 });
 
 pool.on('error', (err) => {
