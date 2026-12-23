@@ -1,4 +1,8 @@
 import express from 'express';
+import { env } from './config/env.js';
+import authRouter from './modules/auth/auth.routes.js';
+import evalRouter from './modules/eval/eval.routes.js';
+import ridersRouter from './modules/riders/riders.routes.js';
 import healthRouter from './routes/health.js';
 import { errorHandler, notFoundHandler } from './shared/errorHandler.js';
 
@@ -15,7 +19,14 @@ export function createApp() {
   // Readiness endpoint: checks Postgres and Redis on demand only (no background polling).
   app.use('/health', healthRouter);
 
-  // Module routers will be mounted under /api/* as each feature is built.
+  app.use('/api/auth', authRouter);
+  app.use('/api/riders', ridersRouter);
+
+  if (env.ENABLE_EVAL_HOOKS) {
+    app.use('/api/eval', evalRouter);
+  }
+
+  // Additional module routers will be mounted under /api/* as each feature is built.
 
   app.use(notFoundHandler);
   app.use(errorHandler);

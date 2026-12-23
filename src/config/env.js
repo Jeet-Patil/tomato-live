@@ -12,9 +12,13 @@ const envSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(3000),
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
   REDIS_URL: z.string().min(1, 'REDIS_URL is required'),
-  JWT_SECRET: z.string().min(1).optional(),
+  JWT_SECRET: z.string().min(16, 'JWT_SECRET must be at least 16 characters'),
+  JWT_EXPIRES_IN: z.string().min(1).default('24h'),
   PAYMENT_WEBHOOK_SECRET: z.string().min(1).optional(),
   ENABLE_EVAL_HOOKS: booleanString,
+  SEED_ADMIN_EMAIL: z.string().trim().toLowerCase().pipe(z.email()).default('admin@tomato.local'),
+  SEED_ADMIN_PASSWORD: z.string().min(8).optional(),
+  SEED_DEMO_PASSWORD: z.string().min(8).optional(),
 });
 
 const parsed = envSchema.safeParse(process.env);
