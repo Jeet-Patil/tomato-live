@@ -1,0 +1,107 @@
+# PROJECT_STATE.md
+
+Reference snapshot for new chats. Keep accurate and concise; do not store secret values here.
+
+## 1. Overview
+- Building **Tomato Live**: order dispatch and live tracking backend (`BRIEF.md`).
+- Scope: 50,000 orders/day city scale; order state machine + idempotent creation, async queue-driven dispatch (no double assignment, respect rider capacity, 30s offer timeout), high-frequency rider location pings (60s offline detection), realtime tracking + ETA (SSE/WS), signed/idempotent payment webhook, grounded AI support, and OpenAPI docs at `/docs`.
+- **Deadline:** 27 Dec 2026, 11:59 PM IST.
+
+## 2. Stack and Hosting
+- **Runtime:** Node.js (ESM, plain JavaScript), Express 5, Zod v4, `bcryptjs`, `jsonwebtoken`, `swagger-ui-express` (installed, unused).
+- **Database:** Neon Postgres via `pg` (raw SQL, no ORM).
+- **Cache / Queue:** Render Key Value (Redis-compatible) via `ioredis` + BullMQ (`bullmq` v6).
+- **Process model:** Single Render free web service (Singapore) running both the Express API and the in-process BullMQ worker.
+- **Live URL:** `https://tomato-live-lb71.onrender.com`
+- **Entrypoint / scripts:** `src/server.js` (`npm start`, `npm run dev`, `npm run migrate`, `npm run seed`).
+
+## 3. Folder Structure
+- `src/app.js` — Express app factory (`/ping`, `/health`, `/api/auth`, `/api/riders`, conditional `/api/eval`, error handlers).
+- `src/server.js` — Bootstraps migrations, HTTP server (`0.0.0.0:$PORT`), in-process BullMQ worker, and `SIGTERM`/`SIGINT` shutdown.
+- `src/config/env.js` — Loads `.env` via `dotenv/config` and validates env vars with Zod.
+- `src/db/` — `postgres.js` (lazy `pg.Pool`), `redis.js` (lazy `ioredis` + BullMQ factory), `migrate.js`, `seed.js`, `migrations/001_initial_schema.sql`.
+- `src/routes/health.js` — On-demand `GET /health` checking Postgres (`SELECT 1`) and Redis (`PING`).
+- `src/shared/` — `errors.js` (`AppError`, `{ error: { code, message, details } }`), `errorHandler.js`, `validate.js` (`validateBody`, `validateParams`).
+- `src/modules/auth/` — Register/login routes, Zod schemas, bcrypt/JWT service, `authenticate` & `requireRole` middleware.
+- `src/modules/riders/` — `GET /api/riders/:id/offers` route/schema/service and `riderLocation.store.js` (Redis GEO + 60s TTL).
+- `src/modules/eval/` — `POST /api/eval/actors` route/schema/service (mounted only when `ENABLE_EVAL_HOOKS=true`).
+- `src/modules/dispatch/` — `worker.js` (BullMQ worker shell on queue `dispatch`, stub processor only).
+- `src/modules/orders/` — Empty placeholder (`.gitkeep`).
+- `src/modules/tracking/` — Empty placeholder (`.gitkeep`).
+- `src/modules/payments/` — Empty placeholder (`.gitkeep`).
+- `src/modules/support/` — Empty placeholder (`.gitkeep`).
+
+## 4. Decisions and Reasons
+- **`GET /ping` never touches DB or Redis:** Safe for Render health checks / uptime pings so Neon can scale to zero.
+- **No idle database polling:** `pg.Pool` is lazy (`idleTimeoutMillis: 15000`, `connectionTimeoutMillis: 10000`), `ioredis` uses `lazyConnect: true`, and there are no `setInterval`/keepalive DB timers.
+- **Single error envelope:** All non-2xx responses (including `400`, `401`, `403`, `404`, `409`, `500`, and `503 /health`) return `{ error: { code, message, details } }`.
+- **Single process on Render free:** API binds `0.0.0.0:$PORT`; BullMQ worker uses a dedicated Redis connection with `maxRetriesPerRequest: null` and capped retry backoff; `SIGTERM` shuts down HTTP → worker → Postgres/Redis with a 10s force-exit timeout.
+- **Deploy-safe migrations:** `src/db/migrate.js` skips Postgres when no `.sql` files exist, uses `pg_advisory_xact_lock` (compatible with Neon direct and pooled URLs), and runs each file in a transaction tracked in `schema_migrations`.
+- **Auth & security:** `HS256`-pinned JWTs (`sub`, `role`, `email`, plus `rider_id`/`restaurant_id`), public registration restricted to `customer`/`restaurant`/`rider`, unified `401 INVALID_CREDENTIALS` on login, seed passwords read strictly from env.
+- **Money & enums in SQL:** `NUMERIC(12, 2)` for currency; `TEXT` + `CHECK` constraints instead of Postgres `ENUM`s for easier migrations.
+- **Batch eval actor creation:** Pre-generated UUIDs + `unnest(...)` batch inserts in one transaction, single bcrypt hash per batch; Redis GEO populated only after `COMMIT`.
+
+## 5. Database (`001_initial_schema.sql` — migrations run)
+- `users` — `id` (UUID PK), `email` (UNIQUE), `password_hash`, `name`, `role` (`CHECK` in `customer|restaurant|rider|admin`), timestamps.
+- `riders` — `id` (UUID PK), `user_id` (UNIQUE FK→`users` CASCADE), `capacity` (`> 0`), `active_load` (`CHECK 0 <= active_load <= capacity`), partial index `idx_riders_available`.
+- `restaurants` — `id` (UUID PK), `user_id` (UNIQUE FK→`users` CASCADE), `name`, `lat`/`lng` (`CHECK` valid bounds).
+- `orders` — FKs `customer_id`→`users`, `restaurant_id`→`restaurants`, `rider_id` (nullable)→`riders` (all RESTRICT); `status` (`PLACED|ACCEPTED|READY|PICKED_UP|DELIVERED|CANCELLED`), `total` (`NUMERIC(12,2) >= 0`), `payment_status` (`PENDING|SUCCEEDED|FAILED|REFUNDED`), `delivery_lat`/`delivery_lng` bounds, lifecycle timestamps; 4 indexes.
+- `idempotency_keys` — FK `user_id`→`users` CASCADE, `UNIQUE (user_id, key)`, `request_hash`, `status_code`/`response_body` paired `CHECK` (both null or both set), `created_at` index.
+- `offers` — FKs `order_id`→`orders` & `rider_id`→`riders` (CASCADE), `status` (`PENDING|ACCEPTED|REJECTED|EXPIRED`), `expires_at`, `responded_at`; **partial unique indexes**: one `PENDING` offer per order, one `ACCEPTED` offer per order; rider-pending, expires-at, and `order_id` indexes.
+- `payment_events` — `event_id` (UNIQUE), FK `order_id`→`orders` RESTRICT, `event_type`, `amount` (`NUMERIC(12,2) >= 0`), `payload` (JSONB), `order_id` index.
+- `order_events` — FK `order_id`→`orders` CASCADE, `from_status` (nullable `CHECK`), `to_status` (`CHECK`), `actor_id` (nullable FK→`users` SET NULL), `actor_role` (`CHECK` includes `system`), `metadata` (JSONB); `(order_id, created_at)` and partial `actor_id` indexes.
+
+## 6. Endpoints
+| Method | Path | Auth | Status |
+|---|---|---|---|
+| GET | `/ping` | None | written (no DB/Redis) |
+| GET | `/health` | None | written (checks Postgres + Redis) |
+| POST | `/api/auth/register` | None (rejects `admin`) | written |
+| POST | `/api/auth/login` | None | written |
+| POST | `/api/eval/actors` | None (only if `ENABLE_EVAL_HOOKS=true`) | verified live (`201`) |
+| GET | `/api/riders/:id/offers` | Bearer JWT (`rider` own `:id` or `admin`) | written |
+
+Not yet implemented (required by `BRIEF.md`): `POST /api/orders`, `GET /api/orders/:id`, `POST /api/orders/:id/status`, `GET /api/orders/:id/track` (SSE/WS), `POST /api/riders/:id/location`, `POST /api/riders/:id/offers/:offerId/accept`, `POST /api/payments/webhook`, `POST /api/support/ask`, OpenAPI `/docs`.
+
+## 7. Feature Status
+Allowed values: `not started`, `written`, `tested locally`, `verified live`.
+
+| Item | Description | Status |
+|---|---|---|
+| M1 | Auth, roles, validation, single error format | written |
+| M2 | Order state machine & idempotent creation | not started |
+| M3 | Rider locations (Redis GEO store written; ping API missing) | not started |
+| M4 | Async dispatch worker, 30s offers, safe accept | not started |
+| M5 | Realtime tracking (SSE/WS) and ETA | not started |
+| M6 | Signed, idempotent payment webhook | not started |
+| M7 | Grounded AI support (`POST /api/support/ask`) + delay classification | not started |
+| G1 | Integration tests for dispatch races | not started |
+| G2 | Simulator script (200 orders, 100 moving riders) | not started |
+| Bonus | Batching (2 orders/route), surge-aware dispatch, rate limiting | not started |
+
+## 8. Environment Variable Names Only
+- `NODE_ENV`, `HOST`, `PORT`
+- `DATABASE_URL`, `REDIS_URL`
+- `JWT_SECRET`, `JWT_EXPIRES_IN`
+- `PAYMENT_WEBHOOK_SECRET`
+- `ENABLE_EVAL_HOOKS`
+- `SEED_ADMIN_EMAIL`, `SEED_ADMIN_PASSWORD`, `SEED_DEMO_PASSWORD`
+
+## 9. Known Issues and Risks
+- **Missing `BRIEF.md` contract endpoints:** Orders, location pings, offer accept, live tracking, payment webhook, AI support, and `/docs` (`swagger-ui-express` unused) are not built yet.
+- **No raw body capture yet:** `src/app.js` uses plain `express.json()`, which discards the raw body required by `BRIEF.md` for `HMAC-SHA256(secret, "<t>.<raw body>")` on `POST /api/payments/webhook`.
+- **`PAYMENT_WEBHOOK_SECRET` is optional in `env.js`:** Server boots without it; `BRIEF.md` requires setting it to the eval test secret on deployment.
+- **Eval actors partial-failure gap:** `eval.service.js` writes Redis GEO after Postgres `COMMIT`; a Redis error leaves DB actors committed with no geo entry.
+- **All eval actors share identical coords:** `eval.service.js` places all created riders and restaurants at exact `near.{lat,lng}`.
+- **Unauthenticated eval hook:** `POST /api/eval/actors` has no auth when `ENABLE_EVAL_HOOKS=true`; must be disabled outside evaluation.
+- **Stale `riders:geo` members:** `rider:seen:<id>` expires in 60s, but `riders:geo` members are never automatically removed; dispatch must check `rider:seen:<id>`.
+- **Redis reconnect behavior on `/health`:** After a failed initial connect with `lazyConnect: true`, `checkRedis()` skips `connect()` because `redis.status !== 'wait'`, relying on `ioredis` background retries.
+- **Migrations run in transactions:** `migrate.js` cannot run non-transactional DDL (`CREATE INDEX CONCURRENTLY`), and runs on every boot once `.sql` files exist.
+- **`NUMERIC(12,2)` returned as string by `pg`:** Serialize `total`/`amount` explicitly when building order/payment responses (`BRIEF.md` expects order JSON to include `id`, `status`, `total`).
+- **No `updated_at` trigger:** Queries must explicitly set `updated_at = NOW()`.
+- **No tests or `README.md`:** `package.json` `"test"` script exits 1, `"main"` is still `"index.js"`, and `README.md` (expected by `BRIEF.md` for tracking docs) does not exist yet.
+- **Startup bcrypt cost:** `auth.service.js` runs `bcrypt.hashSync` once at module load for `DUMMY_PASSWORD_HASH`.
+- **BullMQ worker is a stub:** Logs jobs without business logic; uses a persistent Redis blocking connection on the free tier.
+
+## 10. Next Task
+Verify `POST /api/auth/register`, `POST /api/auth/login`, and `GET /api/riders/:id/offers` (including auth/ownership failure cases and eval rider JWTs) against the live link (`https://tomato-live-lb71.onrender.com`).
