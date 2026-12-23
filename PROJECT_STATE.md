@@ -54,12 +54,12 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 ## 6. Endpoints
 | Method | Path | Auth | Status |
 |---|---|---|---|
-| GET | `/ping` | None | written (no DB/Redis) |
-| GET | `/health` | None | written (checks Postgres + Redis) |
-| POST | `/api/auth/register` | None (rejects `admin`) | written |
-| POST | `/api/auth/login` | None | written |
+| GET | `/ping` | None | verified live (no DB/Redis) |
+| GET | `/health` | None | verified live (checks Postgres + Redis) |
+| POST | `/api/auth/register` | None (rejects `admin`) | verified live |
+| POST | `/api/auth/login` | None | verified live |
 | POST | `/api/eval/actors` | None (only if `ENABLE_EVAL_HOOKS=true`) | verified live (`201`) |
-| GET | `/api/riders/:id/offers` | Bearer JWT (`rider` own `:id` or `admin`) | written |
+| GET | `/api/riders/:id/offers` | Bearer JWT (`rider` own `:id` or `admin`) | verified live |
 
 Not yet implemented (required by `BRIEF.md`): `POST /api/orders`, `GET /api/orders/:id`, `POST /api/orders/:id/status`, `GET /api/orders/:id/track` (SSE/WS), `POST /api/riders/:id/location`, `POST /api/riders/:id/offers/:offerId/accept`, `POST /api/payments/webhook`, `POST /api/support/ask`, OpenAPI `/docs`.
 
@@ -68,9 +68,9 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 
 | Item | Description | Status |
 |---|---|---|
-| M1 | Auth, roles, validation, single error format | written |
+| M1 | Auth, roles, validation, single error format | verified live |
 | M2 | Order state machine & idempotent creation | not started |
-| M3 | Rider locations (Redis GEO store written; ping API missing) | not started |
+| M3 | Rider locations (location store is written; ping API not started) | not started |
 | M4 | Async dispatch worker, 30s offers, safe accept | not started |
 | M5 | Realtime tracking (SSE/WS) and ETA | not started |
 | M6 | Signed, idempotent payment webhook | not started |
@@ -104,4 +104,4 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 - **BullMQ worker is a stub:** Logs jobs without business logic; uses a persistent Redis blocking connection on the free tier.
 
 ## 10. Next Task
-Verify `POST /api/auth/register`, `POST /api/auth/login`, and `GET /api/riders/:id/offers` (including auth/ownership failure cases and eval rider JWTs) against the live link (`https://tomato-live-lb71.onrender.com`).
+Build orders and payments (M2 and M6): idempotent order creation, order state machine, and signed/idempotent payment webhook (with raw body capture for HMAC verification).
