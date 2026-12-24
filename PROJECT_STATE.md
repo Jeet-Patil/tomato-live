@@ -16,17 +16,18 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - **Entrypoint / scripts:** `src/server.js` (`npm start`, `npm run dev`, `npm run migrate`, `npm run seed`).
 
 ## 3. Folder Structure
-- `src/app.js` — Express app factory (`/ping`, `/health`, `/api/auth`, `/api/riders`, conditional `/api/eval`, error handlers).
+- `src/app.js` — Express app factory (`/ping`, `/health`, `/api/auth`, `/api/orders`, `/api/riders`, conditional `/api/eval`, error handlers).
 - `src/server.js` — Bootstraps migrations, HTTP server (`0.0.0.0:$PORT`), in-process BullMQ worker, and `SIGTERM`/`SIGINT` shutdown.
 - `src/config/env.js` — Loads `.env` via `dotenv/config` and validates env vars with Zod.
-- `src/db/` — `postgres.js` (lazy `pg.Pool`), `redis.js` (lazy `ioredis` + BullMQ factory), `migrate.js`, `seed.js`, `migrations/001_initial_schema.sql`.
+- `src/db/` — `postgres.js` (lazy `pg.Pool`), `redis.js` (lazy `ioredis` + BullMQ factory), `migrate.js`, `seed.js`, `migrations/001_initial_schema.sql`, `migrations/002_add_order_items.sql`.
 - `src/routes/health.js` — On-demand `GET /health` checking Postgres (`SELECT 1`) and Redis (`PING`).
 - `src/shared/` — `errors.js` (`AppError`, `{ error: { code, message, details } }`), `errorHandler.js`, `validate.js` (`validateBody`, `validateParams`).
 - `src/modules/auth/` — Register/login routes, Zod schemas, bcrypt/JWT service, `authenticate` & `requireRole` middleware.
 - `src/modules/riders/` — `GET /api/riders/:id/offers` route/schema/service and `riderLocation.store.js` (Redis GEO + 60s TTL).
 - `src/modules/eval/` — `POST /api/eval/actors` route/schema/service (mounted only when `ENABLE_EVAL_HOOKS=true`).
 - `src/modules/dispatch/` — `worker.js` (BullMQ worker shell on queue `dispatch`, stub processor only).
-- `src/modules/orders/` — Empty placeholder (`.gitkeep`).
+- `src/modules/orders/` — `POST /api/orders` (transactional idempotency, server-side paise total, `order_events` insert) and `GET /api/orders/:id` (role/ownership checks).
+- `scripts/test-orders.js` — Orders API verification script (takes `BASE_URL`, creates actors via `/api/eval/actors`).
 - `src/modules/tracking/` — Empty placeholder (`.gitkeep`).
 - `src/modules/payments/` — Empty placeholder (`.gitkeep`).
 - `src/modules/support/` — Empty placeholder (`.gitkeep`).
@@ -41,11 +42,11 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - **Money & enums in SQL:** `NUMERIC(12, 2)` for currency; `TEXT` + `CHECK` constraints instead of Postgres `ENUM`s for easier migrations.
 - **Batch eval actor creation:** Pre-generated UUIDs + `unnest(...)` batch inserts in one transaction, single bcrypt hash per batch; Redis GEO populated only after `COMMIT`.
 
-## 5. Database (`001_initial_schema.sql` — migrations run)
+## 5. Database (`001_initial_schema.sql`, `002_add_order_items.sql` — migrations run)
 - `users` — `id` (UUID PK), `email` (UNIQUE), `password_hash`, `name`, `role` (`CHECK` in `customer|restaurant|rider|admin`), timestamps.
 - `riders` — `id` (UUID PK), `user_id` (UNIQUE FK→`users` CASCADE), `capacity` (`> 0`), `active_load` (`CHECK 0 <= active_load <= capacity`), partial index `idx_riders_available`.
 - `restaurants` — `id` (UUID PK), `user_id` (UNIQUE FK→`users` CASCADE), `name`, `lat`/`lng` (`CHECK` valid bounds).
-- `orders` — FKs `customer_id`→`users`, `restaurant_id`→`restaurants`, `rider_id` (nullable)→`riders` (all RESTRICT); `status` (`PLACED|ACCEPTED|READY|PICKED_UP|DELIVERED|CANCELLED`), `total` (`NUMERIC(12,2) >= 0`), `payment_status` (`PENDING|SUCCEEDED|FAILED|REFUNDED`), `delivery_lat`/`delivery_lng` bounds, lifecycle timestamps; 4 indexes.
+- `orders` — FKs `customer_id`→`users`, `restaurant_id`→`restaurants`, `rider_id` (nullable)→`riders` (all RESTRICT); `status` (`PLACED|ACCEPTED|READY|PICKED_UP|DELIVERED|CANCELLED`), `total` (`NUMERIC(12,2) >= 0`), `payment_status` (`PENDING|SUCCEEDED|FAILED|REFUNDED`), `items` (`JSONB NOT NULL DEFAULT '[]'::jsonb`, array `CHECK` via `002`), `delivery_lat`/`delivery_lng` bounds, lifecycle timestamps; 4 indexes.
 - `idempotency_keys` — FK `user_id`→`users` CASCADE, `UNIQUE (user_id, key)`, `request_hash`, `status_code`/`response_body` paired `CHECK` (both null or both set), `created_at` index.
 - `offers` — FKs `order_id`→`orders` & `rider_id`→`riders` (CASCADE), `status` (`PENDING|ACCEPTED|REJECTED|EXPIRED`), `expires_at`, `responded_at`; **partial unique indexes**: one `PENDING` offer per order, one `ACCEPTED` offer per order; rider-pending, expires-at, and `order_id` indexes.
 - `payment_events` — `event_id` (UNIQUE), FK `order_id`→`orders` RESTRICT, `event_type`, `amount` (`NUMERIC(12,2) >= 0`), `payload` (JSONB), `order_id` index.
@@ -59,9 +60,11 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 | POST | `/api/auth/register` | None (rejects `admin`) | verified live |
 | POST | `/api/auth/login` | None | verified live |
 | POST | `/api/eval/actors` | None (only if `ENABLE_EVAL_HOOKS=true`) | verified live (`201`) |
+| POST | `/api/orders` | Bearer JWT (`customer`) + `Idempotency-Key` | tested locally |
+| GET | `/api/orders/:id` | Bearer JWT (owner customer, restaurant, assigned rider, or `admin`) | tested locally |
 | GET | `/api/riders/:id/offers` | Bearer JWT (`rider` own `:id` or `admin`) | verified live |
 
-Not yet implemented (required by `BRIEF.md`): `POST /api/orders`, `GET /api/orders/:id`, `POST /api/orders/:id/status`, `GET /api/orders/:id/track` (SSE/WS), `POST /api/riders/:id/location`, `POST /api/riders/:id/offers/:offerId/accept`, `POST /api/payments/webhook`, `POST /api/support/ask`, OpenAPI `/docs`.
+Not yet implemented (required by `BRIEF.md`): `POST /api/orders/:id/status`, `GET /api/orders/:id/track` (SSE/WS), `POST /api/riders/:id/location`, `POST /api/riders/:id/offers/:offerId/accept`, `POST /api/payments/webhook`, `POST /api/support/ask`, OpenAPI `/docs`.
 
 ## 7. Feature Status
 Allowed values: `not started`, `written`, `tested locally`, `verified live`.
@@ -69,7 +72,7 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 | Item | Description | Status |
 |---|---|---|
 | M1 | Auth, roles, validation, single error format | verified live |
-| M2 | Order state machine & idempotent creation | not started |
+| M2 | Order state machine & idempotent creation (`POST /api/orders` & `GET /api/orders/:id` tested locally; status transitions not started) | written |
 | M3 | Rider locations (location store is written; ping API not started) | not started |
 | M4 | Async dispatch worker, 30s offers, safe accept | not started |
 | M5 | Realtime tracking (SSE/WS) and ETA | not started |
@@ -99,9 +102,9 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 - **Migrations run in transactions:** `migrate.js` cannot run non-transactional DDL (`CREATE INDEX CONCURRENTLY`), and runs on every boot once `.sql` files exist.
 - **`NUMERIC(12,2)` returned as string by `pg`:** Serialize `total`/`amount` explicitly when building order/payment responses (`BRIEF.md` expects order JSON to include `id`, `status`, `total`).
 - **No `updated_at` trigger:** Queries must explicitly set `updated_at = NOW()`.
-- **No tests or `README.md`:** `package.json` `"test"` script exits 1, `"main"` is still `"index.js"`, and `README.md` (expected by `BRIEF.md` for tracking docs) does not exist yet.
+- **No `README.md` or automated test runner wiring:** `package.json` `"test"` script exits 1, `"main"` is still `"index.js"`, and `README.md` (expected by `BRIEF.md` for tracking docs) does not exist yet (`scripts/test-orders.js` exists for manual/CI runs against a running server).
 - **Startup bcrypt cost:** `auth.service.js` runs `bcrypt.hashSync` once at module load for `DUMMY_PASSWORD_HASH`.
 - **BullMQ worker is a stub:** Logs jobs without business logic; uses a persistent Redis blocking connection on the free tier.
 
 ## 10. Next Task
-Build orders and payments (M2 and M6): idempotent order creation, order state machine, and signed/idempotent payment webhook (with raw body capture for HMAC verification).
+Build order status transitions (`POST /api/orders/:id/status`, M2) and signed/idempotent payment webhook (`POST /api/payments/webhook`, M6, with raw body capture for HMAC verification).
