@@ -47,3 +47,18 @@ export const idempotencyKeySchema = z
   .trim()
   .min(1, 'Idempotency-Key header must be 1-255 characters')
   .max(255, 'Idempotency-Key header must be 1-255 characters');
+
+export const TARGET_ORDER_STATUSES = [
+  'ACCEPTED',
+  'READY',
+  'PICKED_UP',
+  'DELIVERED',
+  'CANCELLED',
+];
+
+export const updateOrderStatusSchema = z.object({
+  status: z.enum(TARGET_ORDER_STATUSES, {
+    message: 'status must be one of: ACCEPTED, READY, PICKED_UP, DELIVERED, CANCELLED',
+  }),
+  reason: z.string().trim().min(1, 'reason cannot be empty').max(500).optional(),
+});

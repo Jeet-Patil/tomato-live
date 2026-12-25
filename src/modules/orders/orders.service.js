@@ -1,7 +1,37 @@
 import { createHash } from 'node:crypto';
 import { pool } from '../../db/postgres.js';
 import { AppError } from '../../shared/errors.js';
+import { enqueueDispatchJob } from '../dispatch/queue.js';
 import { MAX_ORDER_TOTAL_PAISE } from './orders.schemas.js';
+
+// Allowed state transitions and which roles (already authorized for the order) may perform them.
+const ALLOWED_TRANSITIONS = {
+  PLACED: {
+    ACCEPTED: ['restaurant', 'admin'],
+    CANCELLED: ['customer', 'restaurant', 'admin'],
+  },
+  ACCEPTED: {
+    READY: ['restaurant', 'admin'],
+    CANCELLED: ['restaurant', 'admin'],
+  },
+  READY: {
+    PICKED_UP: ['rider', 'admin'],
+    CANCELLED: ['admin'],
+  },
+  PICKED_UP: {
+    DELIVERED: ['rider', 'admin'],
+  },
+  DELIVERED: {},
+  CANCELLED: {},
+};
+
+const LIFECYCLE_TIMESTAMP_COLUMNS = {
+  ACCEPTED: 'accepted_at',
+  READY: 'ready_at',
+  PICKED_UP: 'picked_up_at',
+  DELIVERED: 'delivered_at',
+  CANCELLED: 'cancelled_at',
+};
 
 const ORDER_SELECT_COLUMNS = `
   id,
@@ -234,4 +264,141 @@ export async function getOrderById({ user, orderId }) {
   }
 
   return formatOrderRow(row);
+}
+
+export async function transitionOrderStatus({ user, orderId, targetStatus, reason }) {
+  const client = await pool.connect();
+  let updatedOrder = null;
+
+  try {
+    await client.query('BEGIN');
+
+    const { rows } = await client.query(
+      `SELECT ${ORDER_SELECT_COLUMNS}
+       FROM orders
+       WHERE id = $1
+       FOR UPDATE`,
+      [orderId],
+    );
+
+    const order = rows[0];
+    if (!order) {
+      throw AppError.notFound('Order not found', 'ORDER_NOT_FOUND');
+    }
+
+    if (!canAccessOrder(user, order)) {
+      throw AppError.forbidden('You do not have permission to update this order', 'FORBIDDEN');
+    }
+
+    const allowedRoles = ALLOWED_TRANSITIONS[order.status]?.[targetStatus];
+    if (!allowedRoles) {
+      throw AppError.conflict(
+        `Cannot transition order from ${order.status} to ${targetStatus}`,
+        'ILLEGAL_TRANSITION',
+      );
+    }
+
+    if (!allowedRoles.includes(user.role)) {
+      throw AppError.forbidden(
+        `Role ${user.role} is not allowed to transition order from ${order.status} to ${targetStatus}`,
+        'FORBIDDEN',
+      );
+    }
+
+    if (
+      order.status === 'PLACED' &&
+      targetStatus === 'ACCEPTED' &&
+      order.payment_status !== 'SUCCEEDED'
+    ) {
+      throw AppError.conflict(
+        'Order cannot be accepted before payment succeeds',
+        'PAYMENT_REQUIRED',
+      );
+    }
+
+    if (order.status === 'READY' && targetStatus === 'PICKED_UP' && !order.rider_id) {
+      throw AppError.conflict(
+        'Cannot mark order PICKED_UP without an assigned rider',
+        'ILLEGAL_TRANSITION',
+      );
+    }
+
+    const timestampColumn = LIFECYCLE_TIMESTAMP_COLUMNS[targetStatus];
+    const shouldRefund = targetStatus === 'CANCELLED' && order.payment_status === 'SUCCEEDED';
+    const nextPaymentStatus = shouldRefund ? 'REFUNDED' : order.payment_status;
+
+    const updateRes = await client.query(
+      `UPDATE orders
+       SET status = $1,
+           payment_status = $2,
+           ${timestampColumn} = NOW(),
+           updated_at = NOW()
+       WHERE id = $3
+       RETURNING ${ORDER_SELECT_COLUMNS}`,
+      [targetStatus, nextPaymentStatus, orderId],
+    );
+
+    updatedOrder = formatOrderRow(updateRes.rows[0]);
+
+    const releaseRiderLoad =
+      (targetStatus === 'DELIVERED' || targetStatus === 'CANCELLED') && order.rider_id !== null;
+
+    if (releaseRiderLoad) {
+      await client.query(
+        `UPDATE riders
+         SET active_load = GREATEST(active_load - 1, 0),
+             updated_at = NOW()
+         WHERE id = $1`,
+        [order.rider_id],
+      );
+    }
+
+    let expiredOffersCount = 0;
+    if (targetStatus === 'CANCELLED') {
+      const expireRes = await client.query(
+        `UPDATE offers
+         SET status = 'EXPIRED',
+             responded_at = NOW()
+         WHERE order_id = $1
+           AND status = 'PENDING'`,
+        [orderId],
+      );
+      expiredOffersCount = expireRes.rowCount ?? 0;
+    }
+
+    const metadata = {};
+    if (reason !== undefined) {
+      metadata.reason = reason;
+    }
+    if (shouldRefund) {
+      metadata.payment_status_changed_to = 'REFUNDED';
+    }
+    if (releaseRiderLoad) {
+      metadata.rider_load_released = true;
+    }
+    if (expiredOffersCount > 0) {
+      metadata.expired_offers_count = expiredOffersCount;
+    }
+
+    await client.query(
+      `INSERT INTO order_events (order_id, from_status, to_status, actor_id, actor_role, metadata)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb)`,
+      [orderId, order.status, targetStatus, user.id, user.role, JSON.stringify(metadata)],
+    );
+
+    await client.query('COMMIT');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+
+  // Enqueue dispatch strictly AFTER commit so workers never see uncommitted rows
+  // and Redis outages never roll back or fail the status transition.
+  if (targetStatus === 'READY') {
+    await enqueueDispatchJob(updatedOrder.id);
+  }
+
+  return updatedOrder;
 }

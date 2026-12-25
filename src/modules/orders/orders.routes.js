@@ -6,8 +6,13 @@ import {
   createOrderSchema,
   idempotencyKeySchema,
   orderIdParamSchema,
+  updateOrderStatusSchema,
 } from './orders.schemas.js';
-import { createOrder, getOrderById } from './orders.service.js';
+import {
+  createOrder,
+  getOrderById,
+  transitionOrderStatus,
+} from './orders.service.js';
 
 const router = Router();
 
@@ -60,6 +65,22 @@ router.get(
     const order = await getOrderById({
       user: req.user,
       orderId: req.params.id,
+    });
+    res.status(200).json(order);
+  },
+);
+
+router.post(
+  '/:id/status',
+  authenticate,
+  validateParams(orderIdParamSchema),
+  validateBody(updateOrderStatusSchema),
+  async (req, res) => {
+    const order = await transitionOrderStatus({
+      user: req.user,
+      orderId: req.params.id,
+      targetStatus: req.body.status,
+      reason: req.body.reason,
     });
     res.status(200).json(order);
   },

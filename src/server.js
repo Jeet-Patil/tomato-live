@@ -3,6 +3,7 @@ import { createApp } from './app.js';
 import { runMigrations } from './db/migrate.js';
 import { closePostgres } from './db/postgres.js';
 import { closeRedis } from './db/redis.js';
+import { closeDispatchQueue } from './modules/dispatch/queue.js';
 import { startDispatchWorker } from './modules/dispatch/worker.js';
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
@@ -63,8 +64,12 @@ async function shutdown(signal, exitCode = 0) {
     }
   }
 
-  // 3. Close Postgres pool and shared Redis client.
-  const depResults = await Promise.allSettled([closePostgres(), closeRedis()]);
+  // 3. Close dispatch queue producer, Postgres pool, and shared Redis client.
+  const depResults = await Promise.allSettled([
+    closeDispatchQueue(),
+    closePostgres(),
+    closeRedis(),
+  ]);
   for (const result of depResults) {
     if (result.status === 'rejected') {
       hasError = true;
