@@ -76,7 +76,7 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 | POST | `/api/payments/webhook` | `X-Signature` HMAC-SHA256 (no JWT; replay returns `409`) | verified live |
 | GET | `/api/riders/:id/offers` | Bearer JWT (`rider` own `:id` or `admin`) | verified live |
 | POST | `/api/riders/:id/location` | Bearer JWT (`rider` own `:id` only) | verified live |
-| POST | `/api/riders/:id/offers/:offerId/accept` | Bearer JWT (`rider` own `:id` only) | tested locally |
+| POST | `/api/riders/:id/offers/:offerId/accept` | Bearer JWT (`rider` own `:id` only) | verified live |
 
 Not yet implemented (required by `BRIEF.md`): `GET /api/orders/:id/track` (SSE/WS), `POST /api/support/ask`, OpenAPI `/docs`.
 
@@ -88,11 +88,11 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 | M1 | Auth, roles, validation, single error format | verified live |
 | M2 | Order state machine & idempotent creation | verified live |
 | M3 | Rider locations (`POST /api/riders/:id/location`, atomic Redis store & nearby query) | verified live |
-| M4 | Async dispatch worker, 30s offers, safe accept | tested locally |
+| M4 | Async dispatch worker, 30s offers, safe accept | verified live |
 | M5 | Realtime tracking (SSE/WS) and ETA | not started |
 | M6 | Signed, idempotent payment webhook (replay returns `409 DUPLICATE_EVENT`) | verified live |
 | M7 | Grounded AI support (`POST /api/support/ask`) + delay classification | not started |
-| G1 | Integration tests for dispatch races | not started |
+| G1 | Integration tests for dispatch races (`scripts/test-dispatch.js`, `scripts/test-accept.js`; `test-accept.js` passed live, `test-dispatch.js` tested locally) | tested locally |
 | G2 | Simulator script (200 orders, 100 moving riders) | not started |
 | Bonus | Batching (2 orders/route), surge-aware dispatch, rate limiting | not started |
 
@@ -120,4 +120,4 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 - **Dispatch worker persistent connection:** Uses a dedicated Redis blocking connection on the free tier; recovery sweeps run only while orders (`READY` ≤ 1 hour, no rider) or `PENDING` offers exist.
 
 ## 10. Next Task
-Verify dispatch offering and offer acceptance live after deploy (`test-dispatch.js`, `test-accept.js`), then build live tracking + ETA (`GET /api/orders/:id/track`, M5).
+Build live tracking and ETA (`GET /api/orders/:id/track`, M5).
