@@ -285,14 +285,17 @@ async function main() {
       if (!isLocalTarget || !queueEvents) {
         return `skipped local QueueEvents check for remote target (READY returned 200 for order_id=${happyOrderId})`;
       }
+      const matchesOrderJob = (jobId) =>
+        jobId === happyOrderId || jobId.startsWith(`dispatch-${happyOrderId}-`);
       const deadline = Date.now() + 3000;
-      while (!addedJobIds.has(happyOrderId) && Date.now() < deadline) {
+      while (![...addedJobIds].some(matchesOrderJob) && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 50));
       }
-      if (!addedJobIds.has(happyOrderId)) {
-        throw new Error(`did not observe BullMQ dispatch job added for jobId=${happyOrderId}`);
+      const matched = [...addedJobIds].find(matchesOrderJob);
+      if (!matched) {
+        throw new Error(`did not observe BullMQ dispatch job added for order ${happyOrderId}`);
       }
-      return `jobId=${happyOrderId} observed on queue "dispatch"`;
+      return `jobId=${matched} observed on queue "dispatch"`;
     });
 
     await runCheck('Accept before payment returns 409 PAYMENT_REQUIRED', async () => {

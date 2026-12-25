@@ -25,13 +25,14 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - `src/modules/auth/` — Register/login routes, Zod schemas, bcrypt/JWT service, `authenticate` & `requireRole` middleware.
 - `src/modules/riders/` — `GET /api/riders/:id/offers`, `POST /api/riders/:id/location` (Redis-only, `rider` own `:id`, 503 fail-fast), schemas/service, and `riderLocation.store.js` (atomic `MULTI/EXEC` Redis GEO + 60s TTL, atomic Lua `findNearbyOnlineRiders` with stale pruning).
 - `src/modules/eval/` — `POST /api/eval/actors` route/schema/service (mounted only when `ENABLE_EVAL_HOOKS=true`).
-- `src/modules/dispatch/` — `queue.js` (non-blocking BullMQ producer on queue `dispatch`, `jobId = orderId`, `removeOnComplete: true`, 2s timeout) and `worker.js` (BullMQ worker shell, stub processor only).
+- `src/modules/dispatch/` — `queue.js` (non-blocking BullMQ producer on queue `dispatch`, single-flight ready handshake, unique `dispatch-<orderId>-<uuid>` jobs, deduplicated `retry-<orderId>` & `timeout-<offerId>` jobs with `removeOnComplete`/`removeOnFail`, stale-job cleanup, failure recovery hook), `dispatch.service.js` (`dispatchOrder`, `expireOfferIfOverdue`, `recoverPendingDispatch` with 1h cutoff), and `worker.js` (in-process BullMQ worker processing offers, timeouts, retries via `moveToDelayed`/`DelayedError`, and demand-driven recovery sweep).
 - `src/modules/orders/` — `POST /api/orders` (transactional idempotency, server-side paise total, `order_events`), `GET /api/orders/:id`, and `POST /api/orders/:id/status` (`SELECT ... FOR UPDATE`, state machine, cancel/refund/load release/offer expiry, post-commit dispatch enqueue).
 - `src/modules/payments/` — `POST /api/payments/webhook` (raw-body HMAC-SHA256 verification, 300s timestamp window, `FOR UPDATE` order lock, `payment_events` dedup returning `409 DUPLICATE_EVENT`, integer-paise amount check).
 - `scripts/test-orders.js` — Orders create/view API verification script (takes `BASE_URL`).
 - `scripts/test-status.js` — Order status transitions, race, cancel/refund/load-release, and local BullMQ enqueue verification script (takes `BASE_URL`).
 - `scripts/test-payments.js` — Payment webhook signature, replay, concurrency, amount mismatch, and lifecycle verification script (takes `BASE_URL`).
 - `scripts/test-locations.js` — Rider location ping API and local Redis `findNearbyOnlineRiders` (nearest-first, radius, stale >60s exclusion/pruning, race invariant) verification script (takes `BASE_URL`).
+- `scripts/test-dispatch.js` — Dispatch worker verification script (takes `BASE_URL`): nearest rider, offline/out-of-radius exclusion, 30s offer timeout rotation, late-arriving rider, 16 parallel `READY` orders capacity/single-offer invariant, and local >1h dispatch cutoff check.
 - `src/modules/tracking/` — Empty placeholder (`.gitkeep`).
 - `src/modules/support/` — Empty placeholder (`.gitkeep`).
 
@@ -44,7 +45,8 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - **Auth & security:** `HS256`-pinned JWTs (`sub`, `role`, `email`, plus `rider_id`/`restaurant_id`), public registration restricted to `customer`/`restaurant`/`rider`, unified `401 INVALID_CREDENTIALS` on login, seed passwords read strictly from env.
 - **Money & enums in SQL:** `NUMERIC(12, 2)` for currency; `TEXT` + `CHECK` constraints instead of Postgres `ENUM`s for easier migrations.
 - **Batch eval actor creation:** Pre-generated UUIDs + `unnest(...)` batch inserts in one transaction, single bcrypt hash per batch; Redis GEO populated only after `COMMIT`.
-- **Post-commit best-effort dispatch enqueue:** On `READY`, `queue.js` adds `{ orderId }` (`jobId = orderId`, `removeOnComplete: true`) strictly after `COMMIT` with a 2s timeout and `enableOfflineQueue: false` so Redis outages never roll back or hang the HTTP request.
+- **Post-commit best-effort dispatch enqueue:** On `READY`, `queue.js` adds `{ orderId }` (`jobId = dispatch-<orderId>-<uuid>`, `removeOnComplete: true`, `removeOnFail: true`) strictly after `COMMIT` with a 2s timeout and `enableOfflineQueue: false` so Redis outages never roll back or hang the HTTP request; failed enqueues/timers trigger recovery.
+- **Dispatch offering, 30s timeout & 1h cutoff:** `dispatchOrder()` runs inside one Postgres transaction (`FOR UPDATE OF o`), expires overdue `PENDING` offers first, queries `findNearbyOnlineRiders` (5 km), skips riders in a 10s cooldown after an expired offer for that order, ranks fewest offers then nearest, and locks each candidate (`FOR UPDATE SKIP LOCKED`) before counting unexpired `PENDING` offers in a separate statement (`active_load + pending < capacity`). Offers expire after DB `NOW() + 30s` via delayed `offer-timeout` jobs (`moveToDelayed` + `DelayedError` if early). Retries run every 5s (30s after 5 min) with at most one `retry-<orderId>` job per order, stopping completely for orders `READY` > 1 hour. Startup and failure-triggered recovery sweeps repeat every 30s only while non-expired waiting work exists (zero idle Postgres queries).
 - **Payment webhook raw body & replay behavior:** `/api/payments` mounts before `express.json()` and uses `express.raw({ type: '*/*' })` to verify constant-time `HMAC-SHA256(secret, "<t>.<raw body>")` (300s window; `503` if secret unset). Duplicate `event_id` replays return `409 DUPLICATE_EVENT` with no changes; `AMOUNT_MISMATCH` (`400`) rolls back so retries succeed.
 - **Race-free rider locations & fail-fast Redis:** `src/db/redis.js` uses `enableOfflineQueue: false`, `connectTimeout: 2000`, `maxRetriesPerRequest: 1`, single-flight `ensureRedisConnected()`, and a 2s operation timeout so outages return `503 LOCATION_STORE_UNAVAILABLE` immediately instead of hanging. `setRiderLocations()` uses atomic `MULTI/EXEC` (one round trip) and `findNearbyOnlineRiders()` uses an atomic Redis Lua script (`GEOSEARCH` + `EXISTS rider:seen:<id>` + batched `ZREM`) so stale pruning can never delete a rider who just pinged again.
 
@@ -71,7 +73,7 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 | POST | `/api/orders/:id/status` | Bearer JWT (role/owner per transition, or `admin`) | verified live |
 | POST | `/api/payments/webhook` | `X-Signature` HMAC-SHA256 (no JWT; replay returns `409`) | verified live |
 | GET | `/api/riders/:id/offers` | Bearer JWT (`rider` own `:id` or `admin`) | verified live |
-| POST | `/api/riders/:id/location` | Bearer JWT (`rider` own `:id` only) | tested locally |
+| POST | `/api/riders/:id/location` | Bearer JWT (`rider` own `:id` only) | verified live |
 
 Not yet implemented (required by `BRIEF.md`): `GET /api/orders/:id/track` (SSE/WS), `POST /api/riders/:id/offers/:offerId/accept`, `POST /api/support/ask`, OpenAPI `/docs`.
 
@@ -82,8 +84,8 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 |---|---|---|
 | M1 | Auth, roles, validation, single error format | verified live |
 | M2 | Order state machine & idempotent creation | verified live |
-| M3 | Rider locations (`POST /api/riders/:id/location`, atomic Redis store & nearby query) | tested locally |
-| M4 | Async dispatch worker, 30s offers, safe accept | not started |
+| M3 | Rider locations (`POST /api/riders/:id/location`, atomic Redis store & nearby query) | verified live |
+| M4 | Async dispatch worker, 30s offers, safe accept (offering/timeouts/retries/recovery tested locally; accept endpoint not started) | tested locally |
 | M5 | Realtime tracking (SSE/WS) and ETA | not started |
 | M6 | Signed, idempotent payment webhook (replay returns `409 DUPLICATE_EVENT`) | verified live |
 | M7 | Grounded AI support (`POST /api/support/ask`) + delay classification | not started |
@@ -110,10 +112,9 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 - **Migrations run in transactions:** `migrate.js` cannot run non-transactional DDL (`CREATE INDEX CONCURRENTLY`), and runs on every boot once `.sql` files exist.
 - **`NUMERIC(12,2)` returned as string by `pg`:** Serialize `total`/`amount` explicitly when building order/payment responses (`BRIEF.md` expects order JSON to include `id`, `status`, `total`).
 - **No `updated_at` trigger:** Queries must explicitly set `updated_at = NOW()`.
-- **No `README.md` or automated test runner wiring:** `package.json` `"test"` script exits 1, `"main"` is still `"index.js"`, and `README.md` (expected by `BRIEF.md` for tracking docs) does not exist yet (`scripts/test-orders.js`, `scripts/test-status.js`, `scripts/test-payments.js`, and `scripts/test-locations.js` exist for manual/CI runs against a running server).
+- **No `README.md` or automated test runner wiring:** `package.json` `"test"` script exits 1, `"main"` is still `"index.js"`, and `README.md` (expected by `BRIEF.md` for tracking docs) does not exist yet (`scripts/test-orders.js`, `scripts/test-status.js`, `scripts/test-payments.js`, `scripts/test-locations.js`, and `scripts/test-dispatch.js` exist for manual/CI runs against a running server).
 - **Startup bcrypt cost:** `auth.service.js` runs `bcrypt.hashSync` once at module load for `DUMMY_PASSWORD_HASH`.
-- **Dispatch recovery needed for `READY` orders:** Because `READY` enqueues to BullMQ best-effort after `COMMIT` (logging without failing on Redis outages), M4 dispatch must periodically/on-startup recover `READY` orders where `rider_id IS NULL`.
-- **BullMQ worker is a stub:** Logs jobs without business logic; uses a persistent Redis blocking connection on the free tier.
+- **Dispatch worker persistent connection:** Uses a dedicated Redis blocking connection on the free tier; recovery sweeps run only while orders (`READY` ≤ 1 hour, no rider) or `PENDING` offers exist.
 
 ## 10. Next Task
-Verify `POST /api/riders/:id/location` live after deploy, then build async dispatch worker + offer acceptance (`POST /api/riders/:id/offers/:offerId/accept`, M4), including recovery of `READY` orders with `rider_id IS NULL`.
+Verify dispatch offering live after deploy, then build offer acceptance (`POST /api/riders/:id/offers/:offerId/accept`, M4 step 3).
