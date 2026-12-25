@@ -16,7 +16,7 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - **Entrypoint / scripts:** `src/server.js` (`npm start`, `npm run dev`, `npm run migrate`, `npm run seed`).
 
 ## 3. Folder Structure
-- `src/app.js` — Express app factory (`/ping`, `/health`, `/api/auth`, `/api/orders`, `/api/riders`, conditional `/api/eval`, error handlers).
+- `src/app.js` — Express app factory (`/ping`, `/health`, `/api/payments` before `express.json()`, `/api/auth`, `/api/orders`, `/api/riders`, conditional `/api/eval`, error handlers).
 - `src/server.js` — Bootstraps migrations, HTTP server (`0.0.0.0:$PORT`), in-process BullMQ worker, and `SIGTERM`/`SIGINT` shutdown.
 - `src/config/env.js` — Loads `.env` via `dotenv/config` and validates env vars with Zod.
 - `src/db/` — `postgres.js` (lazy `pg.Pool`), `redis.js` (lazy `ioredis` + BullMQ factory), `migrate.js`, `seed.js`, `migrations/001_initial_schema.sql`, `migrations/002_add_order_items.sql`.
@@ -27,10 +27,11 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - `src/modules/eval/` — `POST /api/eval/actors` route/schema/service (mounted only when `ENABLE_EVAL_HOOKS=true`).
 - `src/modules/dispatch/` — `queue.js` (non-blocking BullMQ producer on queue `dispatch`, `jobId = orderId`, `removeOnComplete: true`, 2s timeout) and `worker.js` (BullMQ worker shell, stub processor only).
 - `src/modules/orders/` — `POST /api/orders` (transactional idempotency, server-side paise total, `order_events`), `GET /api/orders/:id`, and `POST /api/orders/:id/status` (`SELECT ... FOR UPDATE`, state machine, cancel/refund/load release/offer expiry, post-commit dispatch enqueue).
+- `src/modules/payments/` — `POST /api/payments/webhook` (raw-body HMAC-SHA256 verification, 300s timestamp window, `FOR UPDATE` order lock, `payment_events` dedup returning `409 DUPLICATE_EVENT`, integer-paise amount check).
 - `scripts/test-orders.js` — Orders create/view API verification script (takes `BASE_URL`).
 - `scripts/test-status.js` — Order status transitions, race, cancel/refund/load-release, and local BullMQ enqueue verification script (takes `BASE_URL`).
+- `scripts/test-payments.js` — Payment webhook signature, replay, concurrency, amount mismatch, and lifecycle verification script (takes `BASE_URL`).
 - `src/modules/tracking/` — Empty placeholder (`.gitkeep`).
-- `src/modules/payments/` — Empty placeholder (`.gitkeep`).
 - `src/modules/support/` — Empty placeholder (`.gitkeep`).
 
 ## 4. Decisions and Reasons
@@ -43,6 +44,7 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - **Money & enums in SQL:** `NUMERIC(12, 2)` for currency; `TEXT` + `CHECK` constraints instead of Postgres `ENUM`s for easier migrations.
 - **Batch eval actor creation:** Pre-generated UUIDs + `unnest(...)` batch inserts in one transaction, single bcrypt hash per batch; Redis GEO populated only after `COMMIT`.
 - **Post-commit best-effort dispatch enqueue:** On `READY`, `queue.js` adds `{ orderId }` (`jobId = orderId`, `removeOnComplete: true`) strictly after `COMMIT` with a 2s timeout and `enableOfflineQueue: false` so Redis outages never roll back or hang the HTTP request.
+- **Payment webhook raw body & replay behavior:** `/api/payments` mounts before `express.json()` and uses `express.raw({ type: '*/*' })` to verify constant-time `HMAC-SHA256(secret, "<t>.<raw body>")` (300s window; `503` if secret unset). Duplicate `event_id` replays return `409 DUPLICATE_EVENT` with no changes; `AMOUNT_MISMATCH` (`400`) rolls back so retries succeed.
 
 ## 5. Database (`001_initial_schema.sql`, `002_add_order_items.sql` — migrations run)
 - `users` — `id` (UUID PK), `email` (UNIQUE), `password_hash`, `name`, `role` (`CHECK` in `customer|restaurant|rider|admin`), timestamps.
@@ -64,10 +66,11 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 | POST | `/api/eval/actors` | None (only if `ENABLE_EVAL_HOOKS=true`) | verified live (`201`) |
 | POST | `/api/orders` | Bearer JWT (`customer`) + `Idempotency-Key` | verified live |
 | GET | `/api/orders/:id` | Bearer JWT (owner customer, restaurant, assigned rider, or `admin`) | verified live |
-| POST | `/api/orders/:id/status` | Bearer JWT (role/owner per transition, or `admin`) | tested locally |
+| POST | `/api/orders/:id/status` | Bearer JWT (role/owner per transition, or `admin`) | verified live |
+| POST | `/api/payments/webhook` | `X-Signature` HMAC-SHA256 (no JWT; replay returns `409`) | tested locally |
 | GET | `/api/riders/:id/offers` | Bearer JWT (`rider` own `:id` or `admin`) | verified live |
 
-Not yet implemented (required by `BRIEF.md`): `GET /api/orders/:id/track` (SSE/WS), `POST /api/riders/:id/location`, `POST /api/riders/:id/offers/:offerId/accept`, `POST /api/payments/webhook`, `POST /api/support/ask`, OpenAPI `/docs`.
+Not yet implemented (required by `BRIEF.md`): `GET /api/orders/:id/track` (SSE/WS), `POST /api/riders/:id/location`, `POST /api/riders/:id/offers/:offerId/accept`, `POST /api/support/ask`, OpenAPI `/docs`.
 
 ## 7. Feature Status
 Allowed values: `not started`, `written`, `tested locally`, `verified live`.
@@ -75,11 +78,11 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 | Item | Description | Status |
 |---|---|---|
 | M1 | Auth, roles, validation, single error format | verified live |
-| M2 | Order state machine & idempotent creation (`POST /api/orders` & `GET /api/orders/:id` verified live; `POST /api/orders/:id/status` tested locally) | tested locally |
+| M2 | Order state machine & idempotent creation | verified live |
 | M3 | Rider locations (location store is written; ping API not started) | not started |
 | M4 | Async dispatch worker, 30s offers, safe accept | not started |
 | M5 | Realtime tracking (SSE/WS) and ETA | not started |
-| M6 | Signed, idempotent payment webhook | not started |
+| M6 | Signed, idempotent payment webhook (replay returns `409 DUPLICATE_EVENT`) | tested locally |
 | M7 | Grounded AI support (`POST /api/support/ask`) + delay classification | not started |
 | G1 | Integration tests for dispatch races | not started |
 | G2 | Simulator script (200 orders, 100 moving riders) | not started |
@@ -94,9 +97,8 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 - `SEED_ADMIN_EMAIL`, `SEED_ADMIN_PASSWORD`, `SEED_DEMO_PASSWORD`
 
 ## 9. Known Issues and Risks
-- **Missing `BRIEF.md` contract endpoints:** Orders, location pings, offer accept, live tracking, payment webhook, AI support, and `/docs` (`swagger-ui-express` unused) are not built yet.
-- **No raw body capture yet:** `src/app.js` uses plain `express.json()`, which discards the raw body required by `BRIEF.md` for `HMAC-SHA256(secret, "<t>.<raw body>")` on `POST /api/payments/webhook`.
-- **`PAYMENT_WEBHOOK_SECRET` is optional in `env.js`:** Server boots without it; `BRIEF.md` requires setting it to the eval test secret on deployment.
+- **Missing `BRIEF.md` contract endpoints:** Location pings, offer accept, live tracking, AI support, and `/docs` (`swagger-ui-express` unused) are not built yet.
+- **`PAYMENT_WEBHOOK_SECRET` is optional in `env.js`:** Server boots without it, returning `503 WEBHOOK_SECRET_NOT_CONFIGURED` on webhook calls until set (`BRIEF.md` requires setting it to the eval test secret on deployment).
 - **Eval actors partial-failure gap:** `eval.service.js` writes Redis GEO after Postgres `COMMIT`; a Redis error leaves DB actors committed with no geo entry.
 - **All eval actors share identical coords:** `eval.service.js` places all created riders and restaurants at exact `near.{lat,lng}`.
 - **Unauthenticated eval hook:** `POST /api/eval/actors` has no auth when `ENABLE_EVAL_HOOKS=true`; must be disabled outside evaluation.
@@ -105,10 +107,10 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 - **Migrations run in transactions:** `migrate.js` cannot run non-transactional DDL (`CREATE INDEX CONCURRENTLY`), and runs on every boot once `.sql` files exist.
 - **`NUMERIC(12,2)` returned as string by `pg`:** Serialize `total`/`amount` explicitly when building order/payment responses (`BRIEF.md` expects order JSON to include `id`, `status`, `total`).
 - **No `updated_at` trigger:** Queries must explicitly set `updated_at = NOW()`.
-- **No `README.md` or automated test runner wiring:** `package.json` `"test"` script exits 1, `"main"` is still `"index.js"`, and `README.md` (expected by `BRIEF.md` for tracking docs) does not exist yet (`scripts/test-orders.js` exists for manual/CI runs against a running server).
+- **No `README.md` or automated test runner wiring:** `package.json` `"test"` script exits 1, `"main"` is still `"index.js"`, and `README.md` (expected by `BRIEF.md` for tracking docs) does not exist yet (`scripts/test-orders.js`, `scripts/test-status.js`, and `scripts/test-payments.js` exist for manual/CI runs against a running server).
 - **Startup bcrypt cost:** `auth.service.js` runs `bcrypt.hashSync` once at module load for `DUMMY_PASSWORD_HASH`.
 - **Dispatch recovery needed for `READY` orders:** Because `READY` enqueues to BullMQ best-effort after `COMMIT` (logging without failing on Redis outages), M4 dispatch must periodically/on-startup recover `READY` orders where `rider_id IS NULL`.
 - **BullMQ worker is a stub:** Logs jobs without business logic; uses a persistent Redis blocking connection on the free tier.
 
 ## 10. Next Task
-Build the signed, idempotent payment webhook (`POST /api/payments/webhook`, M6, with raw body capture for HMAC verification).
+Build rider location pings (`POST /api/riders/:id/location`, M3) and async dispatch worker + offer acceptance (`POST /api/riders/:id/offers/:offerId/accept`, M4), including recovery of `READY` orders with `rider_id IS NULL`.

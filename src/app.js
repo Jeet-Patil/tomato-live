@@ -3,6 +3,7 @@ import { env } from './config/env.js';
 import authRouter from './modules/auth/auth.routes.js';
 import evalRouter from './modules/eval/eval.routes.js';
 import ordersRouter from './modules/orders/orders.routes.js';
+import paymentsRouter from './modules/payments/payments.routes.js';
 import ridersRouter from './modules/riders/riders.routes.js';
 import healthRouter from './routes/health.js';
 import { errorHandler, notFoundHandler } from './shared/errorHandler.js';
@@ -14,6 +15,9 @@ export function createApp() {
   app.get('/ping', (_req, res) => {
     res.status(200).json({ status: 'ok' });
   });
+
+  // Mount payment webhooks before express.json() so raw request bytes are preserved for HMAC verification.
+  app.use('/api/payments', paymentsRouter);
 
   app.use(express.json());
 
