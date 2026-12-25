@@ -340,19 +340,7 @@ export async function transitionOrderStatus({ user, orderId, targetStatus, reaso
 
     updatedOrder = formatOrderRow(updateRes.rows[0]);
 
-    const releaseRiderLoad =
-      (targetStatus === 'DELIVERED' || targetStatus === 'CANCELLED') && order.rider_id !== null;
-
-    if (releaseRiderLoad) {
-      await client.query(
-        `UPDATE riders
-         SET active_load = GREATEST(active_load - 1, 0),
-             updated_at = NOW()
-         WHERE id = $1`,
-        [order.rider_id],
-      );
-    }
-
+    // Lock order -> offer -> rider to match dispatchOrder and acceptOffer lock ordering.
     let expiredOffersCount = 0;
     if (targetStatus === 'CANCELLED') {
       const expireRes = await client.query(
@@ -364,6 +352,19 @@ export async function transitionOrderStatus({ user, orderId, targetStatus, reaso
         [orderId],
       );
       expiredOffersCount = expireRes.rowCount ?? 0;
+    }
+
+    const releaseRiderLoad =
+      (targetStatus === 'DELIVERED' || targetStatus === 'CANCELLED') && order.rider_id !== null;
+
+    if (releaseRiderLoad) {
+      await client.query(
+        `UPDATE riders
+         SET active_load = GREATEST(active_load - 1, 0),
+             updated_at = NOW()
+         WHERE id = $1`,
+        [order.rider_id],
+      );
     }
 
     const metadata = {};

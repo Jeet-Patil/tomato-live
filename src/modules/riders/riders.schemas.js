@@ -5,6 +5,11 @@ export const riderIdParamSchema = z.object({
   id: z.uuid('Invalid rider ID'),
 });
 
+export const riderOfferParamsSchema = z.object({
+  id: z.uuid('Invalid rider ID'),
+  offerId: z.uuid('Invalid offer ID'),
+});
+
 export const updateRiderLocationSchema = z.object({
   lat: z
     .number()

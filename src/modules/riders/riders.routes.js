@@ -3,8 +3,12 @@ import { AppError } from '../../shared/errors.js';
 import { validateBody, validateParams } from '../../shared/validate.js';
 import { authenticate, requireRole } from '../auth/auth.middleware.js';
 import { RIDER_LOCATION_TTL_SECONDS, setRiderLocations } from './riderLocation.store.js';
-import { riderIdParamSchema, updateRiderLocationSchema } from './riders.schemas.js';
-import { getPendingOffersForRider } from './riders.service.js';
+import {
+  riderIdParamSchema,
+  riderOfferParamsSchema,
+  updateRiderLocationSchema,
+} from './riders.schemas.js';
+import { acceptOffer, getPendingOffersForRider } from './riders.service.js';
 
 const router = Router();
 
@@ -55,6 +59,23 @@ router.get(
 
     const offers = await getPendingOffersForRider(riderId);
     res.status(200).json({ offers });
+  },
+);
+
+router.post(
+  '/:id/offers/:offerId/accept',
+  authenticate,
+  requireRole('rider'),
+  validateParams(riderOfferParamsSchema),
+  async (req, res) => {
+    const { id: riderId, offerId } = req.params;
+
+    if (req.user.rider_id !== riderId) {
+      throw AppError.forbidden('Riders can only accept their own offers', 'FORBIDDEN');
+    }
+
+    const result = await acceptOffer({ riderId, offerId });
+    res.status(200).json(result);
   },
 );
 
