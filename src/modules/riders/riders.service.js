@@ -1,5 +1,6 @@
 import { pool } from '../../db/postgres.js';
 import { AppError } from '../../shared/errors.js';
+import { publishOrderChanged } from '../tracking/tracking.pubsub.js';
 
 export async function getPendingOffersForRider(riderId) {
   const { rows } = await pool.query(
@@ -158,6 +159,7 @@ export async function acceptOffer({ riderId, offerId }) {
     );
 
     await client.query('COMMIT');
+    await publishOrderChanged(order.id);
     return formatAcceptResponse(offer.id, updatedOrderRes.rows[0]);
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});

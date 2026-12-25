@@ -2,6 +2,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { env } from '../../config/env.js';
 import { pool } from '../../db/postgres.js';
 import { AppError } from '../../shared/errors.js';
+import { publishOrderChanged } from '../tracking/tracking.pubsub.js';
 
 const MAX_SIGNATURE_AGE_SECONDS = 300;
 const HEX_SHA256_RE = /^[0-9a-f]{64}$/i;
@@ -156,6 +157,7 @@ export async function processPaymentSucceededWebhook({ event, rawPayload }) {
       nextPaymentStatus = 'SUCCEEDED';
     }
 
+    let orderChanged = false;
     if (nextPaymentStatus !== order.payment_status) {
       await client.query(
         `UPDATE orders
@@ -164,9 +166,14 @@ export async function processPaymentSucceededWebhook({ event, rawPayload }) {
          WHERE id = $2`,
         [nextPaymentStatus, orderId],
       );
+      orderChanged = true;
     }
 
     await client.query('COMMIT');
+
+    if (orderChanged) {
+      await publishOrderChanged(orderId);
+    }
 
     return {
       received: true,

@@ -5,6 +5,8 @@ import { closePostgres } from './db/postgres.js';
 import { closeRedis } from './db/redis.js';
 import { closeDispatchQueue } from './modules/dispatch/queue.js';
 import { startDispatchWorker } from './modules/dispatch/worker.js';
+import { closeTrackingPubSub } from './modules/tracking/tracking.pubsub.js';
+import { closeTrackingStreams } from './modules/tracking/tracking.service.js';
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
 
@@ -46,6 +48,9 @@ async function shutdown(signal, exitCode = 0) {
 
   let hasError = exitCode !== 0;
 
+  // 0. Close open SSE tracking streams before server.close() so shutdown does not hang.
+  closeTrackingStreams();
+
   // 1. Stop accepting new HTTP requests.
   try {
     await closeHttpServer(server);
@@ -64,8 +69,9 @@ async function shutdown(signal, exitCode = 0) {
     }
   }
 
-  // 3. Close dispatch queue producer, Postgres pool, and shared Redis client.
+  // 3. Close tracking subscriber, dispatch queue producer, Postgres pool, and shared Redis client.
   const depResults = await Promise.allSettled([
+    closeTrackingPubSub(),
     closeDispatchQueue(),
     closePostgres(),
     closeRedis(),

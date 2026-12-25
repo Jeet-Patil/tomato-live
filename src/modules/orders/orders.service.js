@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { pool } from '../../db/postgres.js';
 import { AppError } from '../../shared/errors.js';
 import { enqueueDispatchJob } from '../dispatch/queue.js';
+import { publishOrderChanged } from '../tracking/tracking.pubsub.js';
 import { MAX_ORDER_TOTAL_PAISE } from './orders.schemas.js';
 
 // Allowed state transitions and which roles (already authorized for the order) may perform them.
@@ -395,10 +396,15 @@ export async function transitionOrderStatus({ user, orderId, targetStatus, reaso
     client.release();
   }
 
-  // Enqueue dispatch strictly AFTER commit so workers never see uncommitted rows
-  // and Redis outages never roll back or fail the status transition.
+  // Publish order change and (for READY) enqueue dispatch strictly AFTER commit
+  // so subscribers/workers never see uncommitted rows and Redis outages never roll back or fail the request.
   if (targetStatus === 'READY') {
-    await enqueueDispatchJob(updatedOrder.id);
+    await Promise.all([
+      publishOrderChanged(updatedOrder.id),
+      enqueueDispatchJob(updatedOrder.id),
+    ]);
+  } else {
+    await publishOrderChanged(updatedOrder.id);
   }
 
   return updatedOrder;

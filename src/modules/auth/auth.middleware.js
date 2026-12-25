@@ -1,18 +1,7 @@
 import { AppError } from '../../shared/errors.js';
 import { verifyAccessToken } from './auth.service.js';
 
-export function authenticate(req, _res, next) {
-  const header = req.headers.authorization;
-
-  if (!header || !header.startsWith('Bearer ')) {
-    return next(AppError.unauthorized('Missing or invalid Authorization header', 'UNAUTHORIZED'));
-  }
-
-  const token = header.slice('Bearer '.length).trim();
-  if (!token) {
-    return next(AppError.unauthorized('Missing authentication token', 'UNAUTHORIZED'));
-  }
-
+export function authenticateToken(req, token, next) {
   try {
     const payload = verifyAccessToken(token);
 
@@ -35,6 +24,21 @@ export function authenticate(req, _res, next) {
     }
     return next(AppError.unauthorized('Invalid authentication token', 'INVALID_TOKEN'));
   }
+}
+
+export function authenticate(req, _res, next) {
+  const header = req.headers.authorization;
+
+  if (!header || !header.startsWith('Bearer ')) {
+    return next(AppError.unauthorized('Missing or invalid Authorization header', 'UNAUTHORIZED'));
+  }
+
+  const token = header.slice('Bearer '.length).trim();
+  if (!token) {
+    return next(AppError.unauthorized('Missing authentication token', 'UNAUTHORIZED'));
+  }
+
+  return authenticateToken(req, token, next);
 }
 
 export function requireRole(...allowedRoles) {
