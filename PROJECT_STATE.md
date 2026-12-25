@@ -67,7 +67,7 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 | POST | `/api/orders` | Bearer JWT (`customer`) + `Idempotency-Key` | verified live |
 | GET | `/api/orders/:id` | Bearer JWT (owner customer, restaurant, assigned rider, or `admin`) | verified live |
 | POST | `/api/orders/:id/status` | Bearer JWT (role/owner per transition, or `admin`) | verified live |
-| POST | `/api/payments/webhook` | `X-Signature` HMAC-SHA256 (no JWT; replay returns `409`) | tested locally |
+| POST | `/api/payments/webhook` | `X-Signature` HMAC-SHA256 (no JWT; replay returns `409`) | verified live |
 | GET | `/api/riders/:id/offers` | Bearer JWT (`rider` own `:id` or `admin`) | verified live |
 
 Not yet implemented (required by `BRIEF.md`): `GET /api/orders/:id/track` (SSE/WS), `POST /api/riders/:id/location`, `POST /api/riders/:id/offers/:offerId/accept`, `POST /api/support/ask`, OpenAPI `/docs`.
@@ -82,7 +82,7 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 | M3 | Rider locations (location store is written; ping API not started) | not started |
 | M4 | Async dispatch worker, 30s offers, safe accept | not started |
 | M5 | Realtime tracking (SSE/WS) and ETA | not started |
-| M6 | Signed, idempotent payment webhook (replay returns `409 DUPLICATE_EVENT`) | tested locally |
+| M6 | Signed, idempotent payment webhook (replay returns `409 DUPLICATE_EVENT`) | verified live |
 | M7 | Grounded AI support (`POST /api/support/ask`) + delay classification | not started |
 | G1 | Integration tests for dispatch races | not started |
 | G2 | Simulator script (200 orders, 100 moving riders) | not started |

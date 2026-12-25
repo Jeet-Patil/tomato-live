@@ -217,7 +217,8 @@ async function main() {
     await runCheck('Old and future timestamps (>300s) return 401 INVALID_SIGNATURE', async () => {
       const order = await createOrder(120);
       const now = Math.floor(Date.now() / 1000);
-      for (const [label, ts] of [['old', now - 301], ['future', now + 301]]) {
+      // Use a 360s offset (>300s) so minor client/server clock skew cannot land inside the 300s window.
+      for (const [label, ts] of [['old', now - 360], ['future', now + 360]]) {
         const eventId = `evt_${label}_${randomUUID()}`;
         rejectedEventIds.push(eventId);
         const raw = JSON.stringify({
@@ -231,7 +232,7 @@ async function main() {
         }
         assertErrorEnvelope(res.body, label);
       }
-      return 'old (-301s) and future (+301s) both 401';
+      return 'old (-360s) and future (+360s) both 401';
     });
 
     await runCheck('Replay of same event id returns 409 DUPLICATE_EVENT', async () => {
