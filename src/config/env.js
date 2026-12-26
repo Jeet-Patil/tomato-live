@@ -16,6 +16,14 @@ const envSchema = z.object({
   JWT_EXPIRES_IN: z.string().min(1).default('24h'),
   PAYMENT_WEBHOOK_SECRET: z.string().min(1).optional(),
   ENABLE_EVAL_HOOKS: booleanString,
+  GEMINI_API_KEY: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+    z.string().min(1).optional(),
+  ),
+  GEMINI_MODEL: z.preprocess(
+    (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
+    z.string().trim().min(1).default('gemini-3.5-flash-lite'),
+  ),
   SEED_ADMIN_EMAIL: z.string().trim().toLowerCase().pipe(z.email()).default('admin@tomato.local'),
   SEED_ADMIN_PASSWORD: z.string().min(8).optional(),
   SEED_DEMO_PASSWORD: z.string().min(8).optional(),

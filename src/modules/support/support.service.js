@@ -1,7 +1,10 @@
+import { env } from '../../config/env.js';
 import { pool } from '../../db/postgres.js';
 import { AppError } from '../../shared/errors.js';
 import { getRiderLocations } from '../riders/riderLocation.store.js';
+import { guardAnswer } from './answerGuard.js';
 import { classifyDelay, isLiveRiderLocation } from './delayReasons.js';
+import { GEMINI_TIMEOUT_MS, runGeminiSupport } from './geminiAgent.js';
 import { buildTemplateAnswer } from './templates.js';
 import {
   fetchOrderTimelineRows,
@@ -45,7 +48,23 @@ async function resolveTargetOrderId({ user, orderId }) {
   return rows[0].id;
 }
 
-export async function askSupport({ user, orderId, question, now = Date.now() }) {
+function logFallback(reason, statusCode = null) {
+  const statusPart = Number.isInteger(statusCode) ? ` status=${statusCode}` : '';
+  console.warn(`Support Gemini fallback: reason=${reason}${statusPart}`);
+}
+
+export async function askSupport({
+  user,
+  orderId,
+  question,
+  now = Date.now(),
+  geminiClient = null,
+  geminiApiKey = env.GEMINI_API_KEY,
+  geminiModel = env.GEMINI_MODEL,
+  geminiTimeoutMs = GEMINI_TIMEOUT_MS,
+  onFallback = null,
+}) {
+  // 1. Resolve order_id and enforce access check BEFORE calling Gemini.
   const targetOrderId = await resolveTargetOrderId({ user, orderId });
   const order = await loadOrderForSupport(targetOrderId, user);
   const [timeline, locationResult] = await Promise.all([
@@ -57,17 +76,65 @@ export async function askSupport({ user, orderId, question, now = Date.now() }) 
   const status = formatOrderStatusFact(order);
   const etaFact = formatRiderEtaFact(order, riderLocation, redisAvailable, now);
   const delay = classifyDelay({ order, riderLocation, redisAvailable, now });
+  const riderLocationAvailable = order.rider_id
+    ? redisAvailable && isLiveRiderLocation(riderLocation)
+    : null;
 
   const facts = {
     status,
     timeline,
     eta: etaFact.eta,
-    rider_location_available: order.rider_id
-      ? redisAvailable && isLiveRiderLocation(riderLocation)
-      : null,
+    rider_location_available: riderLocationAvailable,
     redis_available: redisAvailable,
     delay,
   };
+
+  // Parameterless tool executors bound strictly to this resolved, access-checked order.
+  const toolExecutors = {
+    getOrderStatus: async () => status,
+    getOrderTimeline: async () => ({ order_id: order.id, events: timeline }),
+    getRiderEta: async () => etaFact,
+    getDelayReason: async () => ({
+      order_id: order.id,
+      status: order.status,
+      delayed: delay.delayed,
+      reason_code: delay.reason_code,
+      minutes_in_stage: delay.minutes_in_stage,
+      redis_available: redisAvailable,
+      rider_location_available: riderLocationAvailable,
+    }),
+  };
+
+  const geminiResult = await runGeminiSupport({
+    question,
+    toolExecutors,
+    client: geminiClient,
+    apiKey: geminiApiKey,
+    model: geminiModel,
+    timeoutMs: geminiTimeoutMs,
+  });
+
+  if (geminiResult.ok) {
+    const guarded = guardAnswer({
+      answer: geminiResult.answer,
+      realStatus: order.status,
+    });
+    if (guarded.ok) {
+      return {
+        order_id: order.id,
+        answer: guarded.answer,
+        facts,
+        delay,
+        source: 'gemini',
+      };
+    }
+
+    logFallback(guarded.reason);
+    onFallback?.({ reason: guarded.reason, statusCode: null });
+  } else {
+    logFallback(geminiResult.reason, geminiResult.statusCode);
+    onFallback?.({ reason: geminiResult.reason, statusCode: geminiResult.statusCode });
+  }
 
   const answer = buildTemplateAnswer({ question, facts });
 

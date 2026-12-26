@@ -8,7 +8,7 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - **Deadline:** 27 Dec 2026, 11:59 PM IST.
 
 ## 2. Stack and Hosting
-- **Runtime:** Node.js (ESM, plain JavaScript), Express 5, Zod v4, `bcryptjs`, `jsonwebtoken`, `swagger-ui-express` (installed, unused).
+- **Runtime:** Node.js (ESM, plain JavaScript), Express 5, Zod v4, `bcryptjs`, `jsonwebtoken`, `@google/genai`, `swagger-ui-express` (installed, unused).
 - **Database:** Neon Postgres via `pg` (raw SQL, no ORM).
 - **Cache / Queue:** Render Key Value (Redis-compatible) via `ioredis` + BullMQ (`bullmq` v6).
 - **Process model:** Single Render free web service (Singapore) running both the Express API and the in-process BullMQ worker.
@@ -37,8 +37,8 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - `src/modules/tracking/` — `eta.js` (pure ETA calculation: constants in one place, haversine × 1.3 at 20 km/h, 15m prep / 5m assignment wait, stage logic), `tracking.pubsub.js` (best-effort post-commit `publishOrderChanged` on `order:<id>:events` with 1s timeout; single shared dedicated Redis subscriber with refcounted `order:*:events` + `rider:*:location` channels and explicit resubscribe before reconnect re-reads), `tracking.service.js` (reuses `getOrderForTracking` access rules, subscribe-before-read for both order and rider channels, serialized per-stream DB re-reads, zero DB queries on pings, 60s stale timer cleared by next ping, 15s heartbeat, terminal `status` → `eta(null)` → `end` + close, `closeTrackingStreams()`), and `tracking.routes.js` (`GET /api/orders/:id/track` with `Bearer` or route-local `?access_token=`).
 - `scripts/test-eta.js` — Pure unit tests for ETA formulas, stages, unknown/stale fallback, and terminal statuses.
 - `scripts/test-tracking.js` — SSE tracking verification script (takes `BASE_URL`): auth/validation JSON errors, header & query token auth (`X-Accel-Buffering` checked on local targets only), snapshot with `rider_location` & `eta`, full lifecycle with live location/ETA drop/`PICKED_UP` retarget/other-rider isolation/nothing after `DELIVERED`, cancellation with refund, already-finished orders, two subscribers on one order, two orders on one rider, and 60s stale/recovery.
-- `src/modules/support/` — M7 step 1 (deterministic template support, no LLM): `delayReasons.js` (pure classifier with injected `now`, thresholds reusing `eta.js` values), `templates.js` (fact-grounded answers), `tools.js` (`getOrderStatus`, `getOrderTimeline`, `getRiderEta`, `getDelayReason` with per-call access checks and Redis-down resilience), `support.schemas.js`, `support.service.js` (`askSupport`, bulk `listDelayedOrders` with batch Redis read), and `support.routes.js` (`POST /api/support/ask`, admin-only `GET /api/support/delays`).
-- `scripts/test-support.js` — Unit + API tests for delay reason boundaries, grounded templates, tool access checks, auth/validation/ownership, missing `order_id`, full lifecycle, cancelled/delivered orders, and admin-only `/delays`.
+- `src/modules/support/` — M7 grounded AI support: `delayReasons.js` (pure classifier with injected `now`, thresholds reusing `eta.js` values), `templates.js` (fact-grounded fallback answers), `tools.js` (`getOrderStatus`, `getOrderTimeline`, `getRiderEta`, `getDelayReason` with per-call access checks and Redis-down resilience), `answerGuard.js` (rejects empty, >800-char, or contradicting current-status claims while allowing history/negations/future phrasing), `geminiAgent.js` (official `@google/genai` manual tool-calling loop, parameterless tools, preserves `thoughtSignature`/`call.id`, no sampling params, max 3 tool rounds, 6s total timeout, safe fallback logging without key/question), `support.schemas.js`, `support.service.js` (`askSupport` access check → server facts/delay → Gemini with template fallback, bulk `listDelayedOrders` with batch Redis read), and `support.routes.js` (`POST /api/support/ask`, admin-only `GET /api/support/delays`).
+- `scripts/test-support.js` — Unit + API + smoke tests for delay reason boundaries, grounded templates, output guard, fake Gemini client (SDK contract, all fallbacks, 403-before-model, prompt injection), tool access checks, auth/validation/ownership, missing `order_id`, full lifecycle, cancelled/delivered orders, admin-only `/delays`, and one real Gemini smoke test.
 
 ## 4. Decisions and Reasons
 - **`GET /ping` never touches DB or Redis:** Safe for Render health checks / uptime pings so Neon can scale to zero.
@@ -85,7 +85,7 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 | POST | `/api/support/ask` | Bearer JWT (`customer` or `admin`) | tested locally |
 | GET | `/api/support/delays` | Bearer JWT (`admin` only) | tested locally |
 
-Not yet implemented (required by `BRIEF.md`): M7 step 2 (Gemini tool-calling), OpenAPI `/docs`.
+Not yet implemented (required by `BRIEF.md`): OpenAPI `/docs`.
 
 ## 7. Feature Status
 Allowed values: `not started`, `written`, `tested locally`, `verified live`.
@@ -98,7 +98,7 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 | M4 | Async dispatch worker, 30s offers, safe accept | verified live |
 | M5 | Realtime tracking (SSE status, heartbeats, live rider location & ETA) | verified live |
 | M6 | Signed, idempotent payment webhook (replay returns `409 DUPLICATE_EVENT`) | verified live |
-| M7 | Grounded AI support (`POST /api/support/ask`) + delay classification (`GET /api/support/delays`) — step 1 template/tools done; step 2 Gemini pending | tested locally |
+| M7 | Grounded AI support (`POST /api/support/ask` with `@google/genai` tool-calling + template fallback) & delay classification (`GET /api/support/delays`) | tested locally |
 | G1 | Integration tests for dispatch races (`scripts/test-dispatch.js`, `scripts/test-accept.js`; `test-accept.js` passed live, `test-dispatch.js` tested locally) | tested locally |
 | G2 | Simulator script (200 orders, 100 moving riders) | not started |
 | Bonus | Batching (2 orders/route), surge-aware dispatch, rate limiting | not started |
@@ -109,6 +109,7 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 - `JWT_SECRET`, `JWT_EXPIRES_IN`
 - `PAYMENT_WEBHOOK_SECRET`
 - `ENABLE_EVAL_HOOKS`
+- `GEMINI_API_KEY` (optional), `GEMINI_MODEL` (optional, default `gemini-3.5-flash-lite`)
 - `SEED_ADMIN_EMAIL`, `SEED_ADMIN_PASSWORD`, `SEED_DEMO_PASSWORD`
 
 ## 9. Known Issues and Risks
@@ -127,4 +128,4 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 - **Dispatch worker persistent connection:** Uses a dedicated Redis blocking connection on the free tier; recovery sweeps run only while orders (`READY` ≤ 1 hour, no rider) or `PENDING` offers exist.
 
 ## 10. Next Task
-Build M7 step 2 (Gemini tool-calling over `src/modules/support/tools.js` with template fallback) and OpenAPI `/docs`.
+Verify M7 live on Render (set `GEMINI_API_KEY` / optional `GEMINI_MODEL` on Render) and build OpenAPI `/docs`.
