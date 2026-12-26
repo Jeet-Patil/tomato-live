@@ -16,7 +16,7 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - **Entrypoint / scripts:** `src/server.js` (`npm start`, `npm run dev`, `npm run migrate`, `npm run seed`).
 
 ## 3. Folder Structure
-- `src/app.js` — Express app factory (`/ping`, `/health`, `/api/payments` before `express.json()`, `/api/auth`, `/api/orders` + tracking SSE route, `/api/riders`, conditional `/api/eval`, error handlers).
+- `src/app.js` — Express app factory (`/ping`, `/health`, `/api/payments` before `express.json()`, `/api/auth`, `/api/orders` + tracking SSE route, `/api/riders`, `/api/support`, conditional `/api/eval`, error handlers).
 - `src/server.js` — Bootstraps migrations, HTTP server (`0.0.0.0:$PORT`), in-process BullMQ worker, and `SIGTERM`/`SIGINT` shutdown (closes SSE streams before `server.close()` and closes tracking subscriber).
 - `src/config/env.js` — Loads `.env` via `dotenv/config` and validates env vars with Zod.
 - `src/db/` — `postgres.js` (lazy `pg.Pool`), `redis.js` (lazy fail-fast `ioredis`, single-flight `ensureRedisConnected`, timeout helper, BullMQ factory), `migrate.js`, `seed.js`, `migrations/001_initial_schema.sql`, `migrations/002_add_order_items.sql`.
@@ -37,7 +37,8 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - `src/modules/tracking/` — `eta.js` (pure ETA calculation: constants in one place, haversine × 1.3 at 20 km/h, 15m prep / 5m assignment wait, stage logic), `tracking.pubsub.js` (best-effort post-commit `publishOrderChanged` on `order:<id>:events` with 1s timeout; single shared dedicated Redis subscriber with refcounted `order:*:events` + `rider:*:location` channels and explicit resubscribe before reconnect re-reads), `tracking.service.js` (reuses `getOrderForTracking` access rules, subscribe-before-read for both order and rider channels, serialized per-stream DB re-reads, zero DB queries on pings, 60s stale timer cleared by next ping, 15s heartbeat, terminal `status` → `eta(null)` → `end` + close, `closeTrackingStreams()`), and `tracking.routes.js` (`GET /api/orders/:id/track` with `Bearer` or route-local `?access_token=`).
 - `scripts/test-eta.js` — Pure unit tests for ETA formulas, stages, unknown/stale fallback, and terminal statuses.
 - `scripts/test-tracking.js` — SSE tracking verification script (takes `BASE_URL`): auth/validation JSON errors, header & query token auth (`X-Accel-Buffering` checked on local targets only), snapshot with `rider_location` & `eta`, full lifecycle with live location/ETA drop/`PICKED_UP` retarget/other-rider isolation/nothing after `DELIVERED`, cancellation with refund, already-finished orders, two subscribers on one order, two orders on one rider, and 60s stale/recovery.
-- `src/modules/support/` — Empty placeholder (`.gitkeep`).
+- `src/modules/support/` — M7 step 1 (deterministic template support, no LLM): `delayReasons.js` (pure classifier with injected `now`, thresholds reusing `eta.js` values), `templates.js` (fact-grounded answers), `tools.js` (`getOrderStatus`, `getOrderTimeline`, `getRiderEta`, `getDelayReason` with per-call access checks and Redis-down resilience), `support.schemas.js`, `support.service.js` (`askSupport`, bulk `listDelayedOrders` with batch Redis read), and `support.routes.js` (`POST /api/support/ask`, admin-only `GET /api/support/delays`).
+- `scripts/test-support.js` — Unit + API tests for delay reason boundaries, grounded templates, tool access checks, auth/validation/ownership, missing `order_id`, full lifecycle, cancelled/delivered orders, and admin-only `/delays`.
 
 ## 4. Decisions and Reasons
 - **`GET /ping` never touches DB or Redis:** Safe for Render health checks / uptime pings so Neon can scale to zero.
@@ -81,7 +82,10 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 | POST | `/api/riders/:id/offers/:offerId/accept` | Bearer JWT (`rider` own `:id` only) | verified live |
 | GET | `/api/orders/:id/track` | Bearer JWT or `?access_token=` (same access rules as `GET /api/orders/:id`) | verified live |
 
-Not yet implemented (required by `BRIEF.md`): `POST /api/support/ask`, OpenAPI `/docs`.
+| POST | `/api/support/ask` | Bearer JWT (`customer` or `admin`) | tested locally |
+| GET | `/api/support/delays` | Bearer JWT (`admin` only) | tested locally |
+
+Not yet implemented (required by `BRIEF.md`): M7 step 2 (Gemini tool-calling), OpenAPI `/docs`.
 
 ## 7. Feature Status
 Allowed values: `not started`, `written`, `tested locally`, `verified live`.
@@ -94,7 +98,7 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 | M4 | Async dispatch worker, 30s offers, safe accept | verified live |
 | M5 | Realtime tracking (SSE status, heartbeats, live rider location & ETA) | verified live |
 | M6 | Signed, idempotent payment webhook (replay returns `409 DUPLICATE_EVENT`) | verified live |
-| M7 | Grounded AI support (`POST /api/support/ask`) + delay classification | not started |
+| M7 | Grounded AI support (`POST /api/support/ask`) + delay classification (`GET /api/support/delays`) — step 1 template/tools done; step 2 Gemini pending | tested locally |
 | G1 | Integration tests for dispatch races (`scripts/test-dispatch.js`, `scripts/test-accept.js`; `test-accept.js` passed live, `test-dispatch.js` tested locally) | tested locally |
 | G2 | Simulator script (200 orders, 100 moving riders) | not started |
 | Bonus | Batching (2 orders/route), surge-aware dispatch, rate limiting | not started |
@@ -123,4 +127,4 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 - **Dispatch worker persistent connection:** Uses a dedicated Redis blocking connection on the free tier; recovery sweeps run only while orders (`READY` ≤ 1 hour, no rider) or `PENDING` offers exist.
 
 ## 10. Next Task
-Build AI support (`POST /api/support/ask`, M7) and OpenAPI `/docs`.
+Build M7 step 2 (Gemini tool-calling over `src/modules/support/tools.js` with template fallback) and OpenAPI `/docs`.

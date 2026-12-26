@@ -110,7 +110,7 @@ function formatOrderRow(row) {
   };
 }
 
-function canAccessOrder(user, order) {
+export function canAccessOrder(user, order) {
   if (user.role === 'admin') return true;
   if (user.role === 'customer') return user.id === order.customer_id;
   if (user.role === 'restaurant') {

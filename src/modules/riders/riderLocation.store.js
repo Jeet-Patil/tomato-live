@@ -122,29 +122,9 @@ export async function setRiderLocations(entries) {
   }
 }
 
-/**
- * Reads a rider's last known position and freshness from Redis in a single MULTI/EXEC round-trip.
- * Returns null if the rider has no stored position (never pinged or already pruned).
- * If `rider:seen:<id>` has expired, returns the last known coordinates with `stale: true`.
- */
-export async function getRiderLocation(riderId) {
-  await ensureRedisConnected();
-
-  const multi = redis.multi();
-  multi.geopos(RIDERS_GEO_KEY, riderId);
-  multi.get(riderLastSeenKey(riderId));
-
-  const results = await withRedisTimeout(
-    multi.exec(),
-    REDIS_OP_TIMEOUT_MS,
-    'Redis location read',
-  );
-  if (!results) {
-    throw new Error('Redis transaction returned no results');
-  }
-
-  const [geoErr, geoReply] = results[0];
-  const [seenErr, seenVal] = results[1];
+function parseRiderLocationPair(riderId, geoResult, seenResult) {
+  const [geoErr, geoReply] = geoResult;
+  const [seenErr, seenVal] = seenResult;
   if (geoErr) throw geoErr;
   if (seenErr) throw seenErr;
 
@@ -169,6 +149,66 @@ export async function getRiderLocation(riderId) {
     recorded_at: isFresh ? new Date(seenMs).toISOString() : null,
     stale: !isFresh,
   };
+}
+
+/**
+ * Reads a rider's last known position and freshness from Redis in a single MULTI/EXEC round-trip.
+ * Returns null if the rider has no stored position (never pinged or already pruned).
+ * If `rider:seen:<id>` has expired, returns the last known coordinates with `stale: true`.
+ */
+export async function getRiderLocation(riderId) {
+  await ensureRedisConnected();
+
+  const multi = redis.multi();
+  multi.geopos(RIDERS_GEO_KEY, riderId);
+  multi.get(riderLastSeenKey(riderId));
+
+  const results = await withRedisTimeout(
+    multi.exec(),
+    REDIS_OP_TIMEOUT_MS,
+    'Redis location read',
+  );
+  if (!results) {
+    throw new Error('Redis transaction returned no results');
+  }
+
+  return parseRiderLocationPair(riderId, results[0], results[1]);
+}
+
+/**
+ * Reads last known positions for multiple riders in a single MULTI/EXEC round-trip.
+ * Returns a Map from riderId to `{ rider_id, lat, lng, recorded_at, stale }` or `null`.
+ */
+export async function getRiderLocations(riderIds) {
+  const uniqueIds = Array.from(new Set(riderIds.filter(Boolean)));
+  const locations = new Map();
+  if (uniqueIds.length === 0) {
+    return locations;
+  }
+
+  await ensureRedisConnected();
+
+  const multi = redis.multi();
+  for (const riderId of uniqueIds) {
+    multi.geopos(RIDERS_GEO_KEY, riderId);
+    multi.get(riderLastSeenKey(riderId));
+  }
+
+  const results = await withRedisTimeout(
+    multi.exec(),
+    REDIS_OP_TIMEOUT_MS,
+    'Redis batch location read',
+  );
+  if (!results) {
+    throw new Error('Redis transaction returned no results');
+  }
+
+  for (let i = 0; i < uniqueIds.length; i += 1) {
+    const riderId = uniqueIds[i];
+    locations.set(riderId, parseRiderLocationPair(riderId, results[i * 2], results[i * 2 + 1]));
+  }
+
+  return locations;
 }
 
 /**
