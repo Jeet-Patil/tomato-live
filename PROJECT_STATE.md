@@ -23,10 +23,10 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - `src/routes/health.js` — On-demand `GET /health` checking Postgres (`SELECT 1`) and Redis (`PING`).
 - `src/shared/` — `errors.js` (`AppError`, `{ error: { code, message, details } }`), `errorHandler.js`, `validate.js` (`validateBody`, `validateParams`).
 - `src/modules/auth/` — Register/login routes, Zod schemas, bcrypt/JWT service, `authenticate` & `requireRole` middleware.
-- `src/modules/riders/` — `GET /api/riders/:id/offers`, `POST /api/riders/:id/location` (Redis-only, `rider` own `:id`, 503 fail-fast), `POST /api/riders/:id/offers/:offerId/accept` (transactional `order → offer → rider` locks, `clock_timestamp()` expiry check, idempotent replay), schemas/service, and `riderLocation.store.js` (atomic `MULTI/EXEC` Redis GEO + 60s TTL, atomic Lua `findNearbyOnlineRiders` with stale pruning).
+- `src/modules/riders/` — `GET /api/riders/:id/offers`, `POST /api/riders/:id/location` (Redis-only, `rider` own `:id`, 503 fail-fast), `POST /api/riders/:id/offers/:offerId/accept` (transactional `order → offer → rider` locks, `clock_timestamp()` expiry check, idempotent replay), schemas/service, and `riderLocation.store.js` (atomic `MULTI/EXEC` Redis GEO + 60s TTL + `PUBLISH rider:<id>:location`, `getRiderLocation`, atomic Lua `findNearbyOnlineRiders` with stale pruning).
 - `src/modules/eval/` — `POST /api/eval/actors` route/schema/service (mounted only when `ENABLE_EVAL_HOOKS=true`).
 - `src/modules/dispatch/` — `queue.js` (non-blocking BullMQ producer on queue `dispatch`, single-flight ready handshake, unique `dispatch-<orderId>-<uuid>` jobs, deduplicated `retry-<orderId>` & `timeout-<offerId>` jobs with `removeOnComplete`/`removeOnFail`, stale-job cleanup, failure recovery hook), `dispatch.service.js` (`dispatchOrder`, `expireOfferIfOverdue`, `recoverPendingDispatch` with 1h cutoff), and `worker.js` (in-process BullMQ worker processing offers, timeouts, retries via `moveToDelayed`/`DelayedError`, and demand-driven recovery sweep).
-- `src/modules/orders/` — `POST /api/orders` (transactional idempotency, server-side paise total, `order_events`), `GET /api/orders/:id`, and `POST /api/orders/:id/status` (`SELECT ... FOR UPDATE`, state machine, cancel/refund/load release/offer expiry, post-commit dispatch enqueue).
+- `src/modules/orders/` — `POST /api/orders` (transactional idempotency, server-side paise total, `order_events`), `GET /api/orders/:id`, `getOrderForTracking` (reuses `canAccessOrder`, joins `restaurants` for coords + `accepted_at`), and `POST /api/orders/:id/status` (`SELECT ... FOR UPDATE`, state machine, cancel/refund/load release/offer expiry, post-commit dispatch enqueue and order event publish).
 - `src/modules/payments/` — `POST /api/payments/webhook` (raw-body HMAC-SHA256 verification, 300s timestamp window, `FOR UPDATE` order lock, `payment_events` dedup returning `409 DUPLICATE_EVENT`, integer-paise amount check).
 - `scripts/test-orders.js` — Orders create/view API verification script (takes `BASE_URL`).
 - `scripts/test-status.js` — Order status transitions, race, cancel/refund/load-release, and local BullMQ enqueue verification script (takes `BASE_URL`).
@@ -34,8 +34,9 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - `scripts/test-locations.js` — Rider location ping API and local Redis `findNearbyOnlineRiders` (nearest-first, radius, stale >60s exclusion/pruning, race invariant) verification script (takes `BASE_URL`).
 - `scripts/test-dispatch.js` — Dispatch worker verification script (takes `BASE_URL`): nearest rider, offline/out-of-radius exclusion, 30s offer timeout rotation, late-arriving rider, 16 parallel `READY` orders capacity/single-offer invariant, and local >1h dispatch cutoff check.
 - `scripts/test-accept.js` — Offer acceptance verification script (takes `BASE_URL`): happy path through `DELIVERED`, 10 parallel idempotent accepts, auth/role/ownership rejections, late accept (overdue `PENDING` + real 30s timeout), accept-vs-cancel races, 20 parallel orders across 6 riders accepting concurrently, and freed slot letting a waiting order be offered.
-- `src/modules/tracking/` — `tracking.pubsub.js` (best-effort post-commit `publishOrderChanged` on `order:<id>:events` with 1s timeout; single shared dedicated Redis subscriber with refcounted channels and explicit resubscribe before reconnect re-reads), `tracking.service.js` (reuses `getOrderById` access rules, subscribe-before-snapshot, serialized per-stream DB re-reads, 15s heartbeat with no DB query, terminal `end` + close, `closeTrackingStreams()`), and `tracking.routes.js` (`GET /api/orders/:id/track` with `Bearer` or route-local `?access_token=`).
-- `scripts/test-tracking.js` — SSE tracking verification script (takes `BASE_URL`): auth/validation JSON errors, header & query token auth, snapshot-first, full lifecycle through `DELIVERED`, cancellation with refund, already-finished orders, and two subscribers with refcounted unsubscribe.
+- `src/modules/tracking/` — `eta.js` (pure ETA calculation: constants in one place, haversine × 1.3 at 20 km/h, 15m prep / 5m assignment wait, stage logic), `tracking.pubsub.js` (best-effort post-commit `publishOrderChanged` on `order:<id>:events` with 1s timeout; single shared dedicated Redis subscriber with refcounted `order:*:events` + `rider:*:location` channels and explicit resubscribe before reconnect re-reads), `tracking.service.js` (reuses `getOrderForTracking` access rules, subscribe-before-read for both order and rider channels, serialized per-stream DB re-reads, zero DB queries on pings, 60s stale timer cleared by next ping, 15s heartbeat, terminal `status` → `eta(null)` → `end` + close, `closeTrackingStreams()`), and `tracking.routes.js` (`GET /api/orders/:id/track` with `Bearer` or route-local `?access_token=`).
+- `scripts/test-eta.js` — Pure unit tests for ETA formulas, stages, unknown/stale fallback, and terminal statuses.
+- `scripts/test-tracking.js` — SSE tracking verification script (takes `BASE_URL`): auth/validation JSON errors, header & query token auth (`X-Accel-Buffering` checked on local targets only), snapshot with `rider_location` & `eta`, full lifecycle with live location/ETA drop/`PICKED_UP` retarget/other-rider isolation/nothing after `DELIVERED`, cancellation with refund, already-finished orders, two subscribers on one order, two orders on one rider, and 60s stale/recovery.
 - `src/modules/support/` — Empty placeholder (`.gitkeep`).
 
 ## 4. Decisions and Reasons
@@ -78,9 +79,9 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 | GET | `/api/riders/:id/offers` | Bearer JWT (`rider` own `:id` or `admin`) | verified live |
 | POST | `/api/riders/:id/location` | Bearer JWT (`rider` own `:id` only) | verified live |
 | POST | `/api/riders/:id/offers/:offerId/accept` | Bearer JWT (`rider` own `:id` only) | verified live |
-| GET | `/api/orders/:id/track` | Bearer JWT or `?access_token=` (same access rules as `GET /api/orders/:id`) | tested locally |
+| GET | `/api/orders/:id/track` | Bearer JWT or `?access_token=` (same access rules as `GET /api/orders/:id`) | step 1 verified live; step 2 tested locally |
 
-Not yet implemented (required by `BRIEF.md`): rider location/ETA in `GET /api/orders/:id/track`, `POST /api/support/ask`, OpenAPI `/docs`.
+Not yet implemented (required by `BRIEF.md`): `POST /api/support/ask`, OpenAPI `/docs`.
 
 ## 7. Feature Status
 Allowed values: `not started`, `written`, `tested locally`, `verified live`.
@@ -91,7 +92,7 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 | M2 | Order state machine & idempotent creation | verified live |
 | M3 | Rider locations (`POST /api/riders/:id/location`, atomic Redis store & nearby query) | verified live |
 | M4 | Async dispatch worker, 30s offers, safe accept | verified live |
-| M5 | Realtime tracking (SSE status step 1 `tested locally`; rider location & ETA not started) | tested locally |
+| M5 | Realtime tracking (step 1 status/heartbeat `verified live`; step 2 rider location & ETA `tested locally`) | tested locally |
 | M6 | Signed, idempotent payment webhook (replay returns `409 DUPLICATE_EVENT`) | verified live |
 | M7 | Grounded AI support (`POST /api/support/ask`) + delay classification | not started |
 | G1 | Integration tests for dispatch races (`scripts/test-dispatch.js`, `scripts/test-accept.js`; `test-accept.js` passed live, `test-dispatch.js` tested locally) | tested locally |
@@ -122,4 +123,4 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 - **Dispatch worker persistent connection:** Uses a dedicated Redis blocking connection on the free tier; recovery sweeps run only while orders (`READY` ≤ 1 hour, no rider) or `PENDING` offers exist.
 
 ## 10. Next Task
-Confirm Render deploy for SSE order status tracking, verify live, then add rider location and ETA to `GET /api/orders/:id/track` (M5 step 2).
+Confirm Render deploy for M5 step 2 (rider location & ETA on `GET /api/orders/:id/track`), verify live, then build AI support (`POST /api/support/ask`, M7) and OpenAPI `/docs`.

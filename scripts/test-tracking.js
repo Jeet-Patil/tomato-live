@@ -7,7 +7,7 @@ const BASE_URL = rawBaseUrl.replace(/\/+$/, '');
 const isLocalTarget = /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(BASE_URL);
 const WEBHOOK_SECRET = process.env.PAYMENT_WEBHOOK_SECRET || 'whsec_aiopen_r2_test';
 
-const EXPECTED_TRACKING_KEYS = [
+const EXPECTED_STATUS_KEYS = [
   'id',
   'status',
   'total',
@@ -16,8 +16,44 @@ const EXPECTED_TRACKING_KEYS = [
   'updated_at',
 ];
 
+const EXPECTED_SNAPSHOT_KEYS = [
+  ...EXPECTED_STATUS_KEYS,
+  'rider_location',
+  'eta',
+];
+
+const EXPECTED_LOCATION_KEYS = [
+  'rider_id',
+  'lat',
+  'lng',
+  'recorded_at',
+  'stale',
+];
+
+const EXPECTED_ETA_KEYS = [
+  'seconds',
+  'arrives_at',
+  'stage',
+  'stale',
+];
+
+const VALID_ETA_STAGES = new Set(['finding_rider', 'to_restaurant', 'to_customer']);
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function assertExactKeys(obj, expectedKeys, label) {
+  if (!obj || typeof obj !== 'object') {
+    throw new Error(`${label}: expected JSON object payload, got ${JSON.stringify(obj)}`);
+  }
+  const actualKeys = Object.keys(obj).sort();
+  const expectedSorted = [...expectedKeys].sort();
+  if (actualKeys.length !== expectedSorted.length || actualKeys.some((k, i) => k !== expectedSorted[i])) {
+    throw new Error(
+      `${label}: expected keys ${JSON.stringify(expectedSorted)}, got ${JSON.stringify(actualKeys)}`,
+    );
+  }
 }
 
 function assertErrorEnvelope(body, label) {
@@ -36,20 +72,49 @@ function assertErrorEnvelope(body, label) {
   }
 }
 
-function assertTrackingPayload(data, label) {
-  if (!data || typeof data !== 'object') {
-    throw new Error(`${label}: expected JSON object payload, got ${JSON.stringify(data)}`);
-  }
-  const actualKeys = Object.keys(data).sort();
-  const expectedSorted = [...EXPECTED_TRACKING_KEYS].sort();
-  if (actualKeys.length !== expectedSorted.length || actualKeys.some((k, i) => k !== expectedSorted[i])) {
-    throw new Error(
-      `${label}: expected keys ${JSON.stringify(expectedSorted)}, got ${JSON.stringify(actualKeys)}`,
-    );
-  }
+function assertStatusPayload(data, label) {
+  assertExactKeys(data, EXPECTED_STATUS_KEYS, label);
   if (typeof data.total !== 'number' || !Number.isFinite(data.total)) {
     throw new Error(`${label}: expected numeric total, got ${typeof data.total}`);
   }
+}
+
+function assertLocationPayload(data, label) {
+  assertExactKeys(data, EXPECTED_LOCATION_KEYS, label);
+  if (typeof data.lat !== 'number' || typeof data.lng !== 'number' || typeof data.stale !== 'boolean') {
+    throw new Error(`${label}: invalid location field types: ${JSON.stringify(data)}`);
+  }
+}
+
+function assertEtaPayload(data, label, { allowNull = false } = {}) {
+  if (data === null) {
+    if (allowNull) return;
+    throw new Error(`${label}: expected ETA object, got null`);
+  }
+  assertExactKeys(data, EXPECTED_ETA_KEYS, label);
+  if (!Number.isInteger(data.seconds) || data.seconds < 0) {
+    throw new Error(`${label}: expected non-negative integer seconds, got ${JSON.stringify(data.seconds)}`);
+  }
+  if (!VALID_ETA_STAGES.has(data.stage)) {
+    throw new Error(`${label}: invalid ETA stage ${JSON.stringify(data.stage)}`);
+  }
+  if (typeof data.stale !== 'boolean') {
+    throw new Error(`${label}: expected boolean stale, got ${typeof data.stale}`);
+  }
+  if (typeof data.arrives_at !== 'string' || !Number.isFinite(Date.parse(data.arrives_at))) {
+    throw new Error(`${label}: invalid arrives_at ${JSON.stringify(data.arrives_at)}`);
+  }
+}
+
+function assertSnapshotPayload(data, label, { allowNullEta = false } = {}) {
+  assertExactKeys(data, EXPECTED_SNAPSHOT_KEYS, label);
+  if (typeof data.total !== 'number' || !Number.isFinite(data.total)) {
+    throw new Error(`${label}: expected numeric total, got ${typeof data.total}`);
+  }
+  if (data.rider_location !== null) {
+    assertLocationPayload(data.rider_location, `${label}.rider_location`);
+  }
+  assertEtaPayload(data.eta, `${label}.eta`, { allowNull: allowNullEta });
 }
 
 function signRawBody(rawBody, secret = WEBHOOK_SECRET, timestamp = Math.floor(Date.now() / 1000)) {
@@ -203,8 +268,8 @@ async function openSseStream(path, { token, queryToken } = {}) {
     }
   })();
 
-  function waitForEvent(predicate, timeoutMs = 10_000, label = 'event') {
-    const existing = events.find(predicate);
+  function waitForEvent(predicate, timeoutMs = 10_000, label = 'event', startIndex = 0) {
+    const existing = events.slice(startIndex).find(predicate);
     if (existing) return Promise.resolve(existing);
     if (closed) {
       return Promise.reject(
@@ -222,7 +287,7 @@ async function openSseStream(path, { token, queryToken } = {}) {
       }, timeoutMs);
 
       function check() {
-        const match = events.find(predicate);
+        const match = events.slice(startIndex).find(predicate);
         if (match) {
           clearTimeout(timer);
           resolve(match);
@@ -287,9 +352,12 @@ function assertSseHeaders(headers, label) {
   if (cacheControl !== 'no-cache, no-transform') {
     throw new Error(`${label}: expected Cache-Control "no-cache, no-transform", got "${cacheControl}"`);
   }
-  const xAccel = headers.get('x-accel-buffering') || '';
-  if (xAccel !== 'no') {
-    throw new Error(`${label}: expected X-Accel-Buffering "no", got "${xAccel}"`);
+  // Render/Cloudflare strips X-Accel-Buffering from client-facing responses.
+  if (isLocalTarget) {
+    const xAccel = headers.get('x-accel-buffering') || '';
+    if (xAccel !== 'no') {
+      throw new Error(`${label}: expected X-Accel-Buffering "no", got "${xAccel}"`);
+    }
   }
 }
 
@@ -326,6 +394,7 @@ async function main() {
   const createdOrderIds = [];
   const cleanupRiderIds = [];
   const openStreams = [];
+  const samples = {};
 
   async function createEvalActors(spec) {
     const res = await request('POST', '/api/eval/actors', { body: spec });
@@ -338,14 +407,14 @@ async function main() {
     return res.body;
   }
 
-  async function createOrder({ customerToken, restaurantId, near, totalItems = 1 }) {
+  async function createOrder({ customerToken, restaurantId, deliveryLocation, totalItems = 1 }) {
     const res = await request('POST', '/api/orders', {
       token: customerToken,
       headers: { 'Idempotency-Key': `track-test-${randomUUID()}` },
       body: {
         restaurant_id: restaurantId,
         items: [{ name: 'Butter Chicken', quantity: totalItems, price: 250 }],
-        delivery_location: { lat: near.lat + 0.005, lng: near.lng + 0.005 },
+        delivery_location: deliveryLocation,
       },
     });
     if (res.status !== 201) {
@@ -380,6 +449,17 @@ async function main() {
     return res.body;
   }
 
+  async function pingRider(rider, coords) {
+    const res = await request('POST', `/api/riders/${rider.id}/location`, {
+      token: rider.token,
+      body: coords,
+    });
+    if (res.status !== 200) {
+      throw new Error(`Rider ping failed: HTTP ${res.status} ${res.rawText}`);
+    }
+    return res.body;
+  }
+
   async function waitForOffer(riderId, riderToken, orderId, timeoutMs = 15_000) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
@@ -393,9 +473,35 @@ async function main() {
     throw new Error(`Timed out waiting for offer for order ${orderId} on rider ${riderId}`);
   }
 
+  async function acceptOrderViaDispatch(order, rider) {
+    const offer = await waitForOffer(rider.id, rider.token, order.id);
+    const acceptRes = await request(
+      'POST',
+      `/api/riders/${rider.id}/offers/${offer.offer_id}/accept`,
+      { token: rider.token },
+    );
+    if (acceptRes.status !== 200) {
+      throw new Error(`Rider accept failed: HTTP ${acceptRes.status} ${acceptRes.rawText}`);
+    }
+    return acceptRes.body;
+  }
+
+  async function clearRiderGeo(riderIds) {
+    if (!isLocalTarget || !process.env.REDIS_URL || riderIds.length === 0) return;
+    const r = new Redis(process.env.REDIS_URL, { maxRetriesPerRequest: 1 });
+    try {
+      await r.zrem('riders:geo', ...riderIds);
+      await r.del(...riderIds.map((id) => `rider:seen:${id}`));
+    } finally {
+      await r.quit().catch(() => r.disconnect());
+    }
+  }
+
   try {
-    // Use an isolated coordinate far from other tests so our single rider receives our order.
+    // Use an isolated coordinate region so only our test rider gets our offers.
     const near = { lat: 19.076 + Math.random() * 0.01, lng: 72.8777 + Math.random() * 0.01 };
+    const delivery = { lat: near.lat + 0.03, lng: near.lng }; // ~3.3 km north
+
     const actors = await createEvalActors({
       riders: 1,
       restaurants: 1,
@@ -408,14 +514,23 @@ async function main() {
     const customer2 = actors.customers[1];
     const rider = actors.riders[0];
 
+    // Second unrelated rider far away (outside 5 km dispatch radius) to verify no cross-rider leaks.
+    const otherActors = await createEvalActors({
+      riders: 1,
+      restaurants: 0,
+      customers: 0,
+      near: { lat: near.lat + 0.2, lng: near.lng + 0.2 },
+      rider_capacity: 2,
+    });
+    const otherRider = otherActors.riders[0];
+
     const baseOrder = await createOrder({
       customerToken: customer1.token,
       restaurantId: restaurant.id,
-      near,
+      deliveryLocation: delivery,
     });
 
     await runCheck('Auth & validation errors return JSON before SSE headers', async () => {
-      // No token
       const noToken = await openSseStream(`/api/orders/${baseOrder.id}/track`);
       if (noToken.ok || noToken.status !== 401) {
         throw new Error(`Expected 401 without token, got ${noToken.status}`);
@@ -425,7 +540,6 @@ async function main() {
       }
       assertErrorEnvelope(noToken.body, 'no token');
 
-      // Invalid UUID
       const badUuid = await openSseStream('/api/orders/not-a-uuid/track', {
         token: customer1.token,
       });
@@ -434,7 +548,6 @@ async function main() {
       }
       assertErrorEnvelope(badUuid.body, 'bad uuid');
 
-      // Another customer
       const otherCust = await openSseStream(`/api/orders/${baseOrder.id}/track`, {
         token: customer2.token,
       });
@@ -443,7 +556,6 @@ async function main() {
       }
       assertErrorEnvelope(otherCust.body, 'other customer');
 
-      // Unknown order
       const unknownOrder = await openSseStream(`/api/orders/${randomUUID()}/track`, {
         token: customer1.token,
       });
@@ -452,7 +564,6 @@ async function main() {
       }
       assertErrorEnvelope(unknownOrder.body, 'unknown order');
 
-      // Ensure ?access_token= is NOT accepted on GET /api/orders/:id
       const queryOnGetOrder = await request(
         'GET',
         `/api/orders/${baseOrder.id}?access_token=${encodeURIComponent(customer1.token)}`,
@@ -465,7 +576,7 @@ async function main() {
       return '401, 400, 403, 404 JSON + query token rejected on GET /api/orders/:id';
     });
 
-    await runCheck('Header auth and query token auth return SSE headers and snapshot first', async () => {
+    await runCheck('Header auth and query token auth return SSE headers and snapshot with rider_location & eta', async () => {
       const sHeader = await openSseStream(`/api/orders/${baseOrder.id}/track`, {
         token: customer1.token,
       });
@@ -475,9 +586,21 @@ async function main() {
       }
       assertSseHeaders(sHeader.headers, 'header auth');
       const snap1 = await sHeader.waitForEvent((e) => e.event === 'snapshot', 5_000, 'header snapshot');
-      assertTrackingPayload(snap1.data, 'header snapshot');
+      assertSnapshotPayload(snap1.data, 'header snapshot');
       if (sHeader.events[0].event !== 'snapshot') {
         throw new Error(`Expected first event to be snapshot, got ${sHeader.events[0].event}`);
+      }
+      if (snap1.data.rider_location !== null || snap1.data.eta.stage !== 'finding_rider' || snap1.data.eta.stale !== false) {
+        throw new Error(`Unexpected unassigned snapshot: ${JSON.stringify(snap1.data)}`);
+      }
+      samples.snapshot = snap1.data;
+
+      // Ensure no location event arrives before rider assignment even if riders ping.
+      await pingRider(rider, { lat: near.lat + 0.002, lng: near.lng });
+      await pingRider(otherRider, { lat: near.lat + 0.201, lng: near.lng + 0.2 });
+      await sleep(300);
+      if (sHeader.events.some((e) => e.event === 'location')) {
+        throw new Error(`Unexpected location event before assignment: ${JSON.stringify(sHeader.events)}`);
       }
       sHeader.close();
 
@@ -490,24 +613,24 @@ async function main() {
       }
       assertSseHeaders(sQuery.headers, 'query auth');
       const snap2 = await sQuery.waitForEvent((e) => e.event === 'snapshot', 5_000, 'query snapshot');
-      assertTrackingPayload(snap2.data, 'query snapshot');
+      assertSnapshotPayload(snap2.data, 'query snapshot');
       if (snap2.data.id !== baseOrder.id || snap2.data.status !== 'PLACED') {
         throw new Error(`Unexpected snapshot data: ${JSON.stringify(snap2.data)}`);
       }
       sQuery.close();
 
-      return 'both Bearer and ?access_token= deliver valid snapshot first';
+      return 'both Bearer and ?access_token= deliver valid snapshot; no location before assignment';
     });
 
     let deliveredOrderId = null;
 
     await runCheck(
-      'Full lifecycle: payment -> ACCEPTED -> READY -> rider accept -> PICKED_UP -> DELIVERED -> end',
+      'Full lifecycle with live rider location, ETA drop, PICKED_UP retarget, other-rider isolation, and nothing after DELIVERED',
       async () => {
         const order = await createOrder({
           customerToken: customer1.token,
           restaurantId: restaurant.id,
-          near,
+          deliveryLocation: delivery,
         });
         deliveredOrderId = order.id;
 
@@ -521,8 +644,8 @@ async function main() {
         assertSseHeaders(stream.headers, 'lifecycle');
 
         const snap = await stream.waitForEvent((e) => e.event === 'snapshot', 5_000, 'snapshot');
-        assertTrackingPayload(snap.data, 'lifecycle snapshot');
-        if (snap.data.status !== 'PLACED' || snap.data.payment_status !== 'PENDING' || snap.data.rider_id !== null) {
+        assertSnapshotPayload(snap.data, 'lifecycle snapshot');
+        if (snap.data.rider_location !== null || snap.data.eta.stage !== 'finding_rider') {
           throw new Error(`Unexpected initial snapshot: ${JSON.stringify(snap.data)}`);
         }
 
@@ -533,7 +656,7 @@ async function main() {
           5_000,
           'payment SUCCEEDED',
         );
-        assertTrackingPayload(paidEvt.data, 'payment status');
+        assertStatusPayload(paidEvt.data, 'payment status');
 
         // 2. Restaurant accepts
         await setOrderStatus(order.id, restaurant.token, 'ACCEPTED');
@@ -542,9 +665,11 @@ async function main() {
           5_000,
           'ACCEPTED',
         );
-        assertTrackingPayload(acceptedEvt.data, 'ACCEPTED status');
+        assertStatusPayload(acceptedEvt.data, 'ACCEPTED status');
 
-        // 3. Restaurant marks READY (triggers dispatch)
+        // 3. Place rider ~3 km south of restaurant (still inside 5 km radius) and mark READY
+        const farFromRest = { lat: near.lat - 0.027, lng: near.lng };
+        await pingRider(rider, farFromRest);
         await setOrderStatus(order.id, restaurant.token, 'READY');
         await stream.waitForEvent(
           (e) => e.event === 'status' && e.data.status === 'READY',
@@ -552,60 +677,146 @@ async function main() {
           'READY',
         );
 
-        // 4. Rider receives offer and accepts (rider_id appears)
-        const offer = await waitForOffer(rider.id, rider.token, order.id);
-        const acceptRes = await request(
-          'POST',
-          `/api/riders/${rider.id}/offers/${offer.offer_id}/accept`,
-          { token: rider.token },
-        );
-        if (acceptRes.status !== 200) {
-          throw new Error(`Rider accept failed: HTTP ${acceptRes.status} ${acceptRes.rawText}`);
-        }
+        // 4. Rider accepts -> rider_id appears + initial location + to_restaurant ETA
+        const idxBeforeAssign = stream.events.length;
+        await acceptOrderViaDispatch(order, rider);
         const assignedEvt = await stream.waitForEvent(
           (e) => e.event === 'status' && e.data.rider_id === rider.id,
           5_000,
           'rider assigned',
+          idxBeforeAssign,
         );
-        assertTrackingPayload(assignedEvt.data, 'rider assigned status');
+        assertStatusPayload(assignedEvt.data, 'rider assigned status');
+        const initLoc = await stream.waitForEvent(
+          (e) => e.event === 'location' && e.data.rider_id === rider.id,
+          5_000,
+          'initial rider location',
+          idxBeforeAssign,
+        );
+        assertLocationPayload(initLoc.data, 'initial location');
+        const etaFar = await stream.waitForEvent(
+          (e) => e.event === 'eta' && e.data.stage === 'to_restaurant',
+          5_000,
+          'initial to_restaurant eta',
+          idxBeforeAssign,
+        );
+        assertEtaPayload(etaFar.data, 'etaFar');
 
-        // 5. Rider picks up
+        // 5. Another rider pings -> must NOT arrive on this stream
+        const idxBeforeOtherPing = stream.events.length;
+        await pingRider(otherRider, { lat: near.lat + 0.202, lng: near.lng + 0.2 });
+        await sleep(300);
+        const leaked = stream.events.slice(idxBeforeOtherPing).filter((e) => e.event === 'location');
+        if (leaked.length > 0) {
+          throw new Error(`Received another rider's location: ${JSON.stringify(leaked)}`);
+        }
+
+        // 6. Rider moves closer to restaurant -> location + lower ETA
+        const idxBeforeCloserPing = stream.events.length;
+        const closerToRest = { lat: near.lat - 0.002, lng: near.lng };
+        await pingRider(rider, closerToRest);
+        const locCloser = await stream.waitForEvent(
+          (e) => e.event === 'location' && e.data.rider_id === rider.id && e.data.stale === false,
+          5_000,
+          'closer location',
+          idxBeforeCloserPing,
+        );
+        assertLocationPayload(locCloser.data, 'closer location');
+        const etaCloser = await stream.waitForEvent(
+          (e) => e.event === 'eta' && e.data.stage === 'to_restaurant',
+          5_000,
+          'closer eta',
+          idxBeforeCloserPing,
+        );
+        assertEtaPayload(etaCloser.data, 'etaCloser');
+        if (!(etaCloser.data.seconds < etaFar.data.seconds)) {
+          throw new Error(`Expected ETA to drop as rider gets closer (${etaFar.data.seconds}s -> ${etaCloser.data.seconds}s)`);
+        }
+
+        samples.location = locCloser.data;
+        samples.eta = etaCloser.data;
+
+        // 7. PICKED_UP -> stage changes to to_customer
+        const idxBeforePickup = stream.events.length;
         await setOrderStatus(order.id, rider.token, 'PICKED_UP');
         await stream.waitForEvent(
           (e) => e.event === 'status' && e.data.status === 'PICKED_UP',
           5_000,
           'PICKED_UP',
+          idxBeforePickup,
         );
+        const etaPickup = await stream.waitForEvent(
+          (e) => e.event === 'eta' && e.data.stage === 'to_customer',
+          5_000,
+          'to_customer eta after pickup',
+          idxBeforePickup,
+        );
+        assertEtaPayload(etaPickup.data, 'etaPickup');
 
-        // 6. Rider delivers -> end -> close
+        // 8. Rider moves closer to customer -> to_customer ETA drops
+        const idxBeforeCustPing = stream.events.length;
+        await pingRider(rider, { lat: delivery.lat - 0.003, lng: delivery.lng });
+        await stream.waitForEvent(
+          (e) => e.event === 'location' && e.data.rider_id === rider.id,
+          5_000,
+          'near customer location',
+          idxBeforeCustPing,
+        );
+        const etaNearCust = await stream.waitForEvent(
+          (e) => e.event === 'eta' && e.data.stage === 'to_customer',
+          5_000,
+          'near customer eta',
+          idxBeforeCustPing,
+        );
+        if (!(etaNearCust.data.seconds < etaPickup.data.seconds)) {
+          throw new Error(`Expected to_customer ETA to drop (${etaPickup.data.seconds}s -> ${etaNearCust.data.seconds}s)`);
+        }
+
+        // 9. Rider delivers -> status, eta(null), end -> close; nothing after DELIVERED
+        const idxBeforeDeliver = stream.events.length;
         await setOrderStatus(order.id, rider.token, 'DELIVERED');
         await stream.waitForEvent(
           (e) => e.event === 'status' && e.data.status === 'DELIVERED',
           5_000,
           'DELIVERED',
+          idxBeforeDeliver,
         );
-        const endEvt = await stream.waitForEvent((e) => e.event === 'end', 5_000, 'end');
+        const etaEnd = await stream.waitForEvent(
+          (e) => e.event === 'eta' && e.data === null,
+          5_000,
+          'eta null on DELIVERED',
+          idxBeforeDeliver,
+        );
+        assertEtaPayload(etaEnd.data, 'etaEnd', { allowNull: true });
+        const endEvt = await stream.waitForEvent((e) => e.event === 'end', 5_000, 'end', idxBeforeDeliver);
         if (endEvt.data?.status !== 'DELIVERED') {
           throw new Error(`Unexpected end event payload: ${JSON.stringify(endEvt.data)}`);
         }
         await stream.waitForClose(5_000);
 
-        const lastTwo = stream.events.slice(-2).map((e) => e.event);
-        if (lastTwo[0] !== 'status' || lastTwo[1] !== 'end') {
-          throw new Error(`Expected final events [status, end], got ${JSON.stringify(lastTwo)}`);
+        const lastThree = stream.events.slice(-3).map((e) => e.event);
+        if (lastThree[0] !== 'status' || lastThree[1] !== 'eta' || lastThree[2] !== 'end') {
+          throw new Error(`Expected final events [status, eta, end], got ${JSON.stringify(lastThree)}`);
         }
 
-        return `${stream.events.length} events received, closed after DELIVERED`;
+        const finalCount = stream.events.length;
+        await pingRider(rider, { lat: delivery.lat, lng: delivery.lng });
+        await sleep(300);
+        if (stream.events.length !== finalCount) {
+          throw new Error(`Received unexpected events after DELIVERED: ${JSON.stringify(stream.events.slice(finalCount))}`);
+        }
+
+        return `to_restaurant ${etaFar.data.seconds}s->${etaCloser.data.seconds}s, to_customer ${etaPickup.data.seconds}s->${etaNearCust.data.seconds}s, closed cleanly`;
       },
     );
 
     let cancelledOrderId = null;
 
-    await runCheck('Cancellation sends REFUNDED + CANCELLED + end and closes stream', async () => {
+    await runCheck('Cancellation sends REFUNDED + CANCELLED + eta(null) + end and closes stream', async () => {
       const order = await createOrder({
         customerToken: customer1.token,
         restaurantId: restaurant.id,
-        near,
+        deliveryLocation: delivery,
       });
       cancelledOrderId = order.id;
 
@@ -622,25 +833,33 @@ async function main() {
         'cancel payment',
       );
 
+      const idxBeforeCancel = stream.events.length;
       await setOrderStatus(order.id, customer1.token, 'CANCELLED', 'Changed mind');
       const cancelEvt = await stream.waitForEvent(
         (e) => e.event === 'status' && e.data.status === 'CANCELLED',
         5_000,
         'CANCELLED',
+        idxBeforeCancel,
       );
       if (cancelEvt.data.payment_status !== 'REFUNDED') {
         throw new Error(`Expected payment_status REFUNDED on cancel, got ${cancelEvt.data.payment_status}`);
       }
-      const endEvt = await stream.waitForEvent((e) => e.event === 'end', 5_000, 'cancel end');
+      await stream.waitForEvent(
+        (e) => e.event === 'eta' && e.data === null,
+        5_000,
+        'cancel eta null',
+        idxBeforeCancel,
+      );
+      const endEvt = await stream.waitForEvent((e) => e.event === 'end', 5_000, 'cancel end', idxBeforeCancel);
       if (endEvt.data?.status !== 'CANCELLED') {
         throw new Error(`Unexpected cancel end payload: ${JSON.stringify(endEvt.data)}`);
       }
       await stream.waitForClose(5_000);
 
-      return 'CANCELLED + REFUNDED + end delivered and closed';
+      return 'CANCELLED + REFUNDED + eta(null) + end delivered and closed';
     });
 
-    await runCheck('Already-finished order sends snapshot + end and closes immediately', async () => {
+    await runCheck('Already-finished order sends snapshot(rider_location:null, eta:null) + end and closes immediately', async () => {
       for (const [label, orderId, expectedStatus] of [
         ['DELIVERED', deliveredOrderId, 'DELIVERED'],
         ['CANCELLED', cancelledOrderId, 'CANCELLED'],
@@ -664,20 +883,23 @@ async function main() {
         if (stream.events[0].event !== 'snapshot' || stream.events[0].data.status !== expectedStatus) {
           throw new Error(`Unexpected snapshot for ${label}: ${JSON.stringify(stream.events[0])}`);
         }
-        assertTrackingPayload(stream.events[0].data, `finished ${label} snapshot`);
+        assertSnapshotPayload(stream.events[0].data, `finished ${label} snapshot`, { allowNullEta: true });
+        if (stream.events[0].data.rider_location !== null || stream.events[0].data.eta !== null) {
+          throw new Error(`Expected null rider_location and eta for finished ${label}: ${JSON.stringify(stream.events[0].data)}`);
+        }
         if (stream.events[1].event !== 'end' || stream.events[1].data.status !== expectedStatus) {
           throw new Error(`Unexpected end for ${label}: ${JSON.stringify(stream.events[1])}`);
         }
       }
 
-      return 'DELIVERED and CANCELLED both emit [snapshot, end] and close';
+      return 'DELIVERED and CANCELLED both emit [snapshot(null,null), end] and close';
     });
 
     await runCheck('Two subscribers on one order share updates and respect refcounted unsubscribe', async () => {
       const order = await createOrder({
         customerToken: customer1.token,
         restaurantId: restaurant.id,
-        near,
+        deliveryLocation: delivery,
       });
 
       const [streamA, streamB] = await Promise.all([
@@ -695,7 +917,6 @@ async function main() {
         streamB.waitForEvent((e) => e.event === 'snapshot', 5_000, 'B snapshot'),
       ]);
 
-      // Both receive payment update
       await sendPaymentWebhook(order.id, order.total);
       await Promise.all([
         streamA.waitForEvent(
@@ -710,7 +931,6 @@ async function main() {
         ),
       ]);
 
-      // Close A; B must STILL receive subsequent ACCEPTED and CANCELLED updates
       streamA.close();
       await streamA.waitForClose(5_000);
       await sleep(150);
@@ -733,6 +953,137 @@ async function main() {
 
       return 'both received payment; closing A kept B subscribed through ACCEPTED and CANCELLED';
     });
+
+    await runCheck('Two orders assigned to one rider both receive location and ETA updates', async () => {
+      const order1 = await createOrder({
+        customerToken: customer1.token,
+        restaurantId: restaurant.id,
+        deliveryLocation: delivery,
+      });
+      const order2 = await createOrder({
+        customerToken: customer1.token,
+        restaurantId: restaurant.id,
+        deliveryLocation: { lat: delivery.lat + 0.01, lng: delivery.lng },
+      });
+
+      await pingRider(rider, { lat: near.lat - 0.01, lng: near.lng });
+
+      for (const o of [order1, order2]) {
+        await sendPaymentWebhook(o.id, o.total);
+        await setOrderStatus(o.id, restaurant.token, 'ACCEPTED');
+        await setOrderStatus(o.id, restaurant.token, 'READY');
+        await acceptOrderViaDispatch(o, rider);
+      }
+
+      const [s1, s2] = await Promise.all([
+        openSseStream(`/api/orders/${order1.id}/track`, { token: customer1.token }),
+        openSseStream(`/api/orders/${order2.id}/track`, { token: customer1.token }),
+      ]);
+      openStreams.push(s1, s2);
+
+      const [snap1, snap2] = await Promise.all([
+        s1.waitForEvent((e) => e.event === 'snapshot', 5_000, 'order1 snapshot'),
+        s2.waitForEvent((e) => e.event === 'snapshot', 5_000, 'order2 snapshot'),
+      ]);
+      assertSnapshotPayload(snap1.data, 'order1 snapshot');
+      assertSnapshotPayload(snap2.data, 'order2 snapshot');
+      if (!snap1.data.rider_location || !snap2.data.rider_location) {
+        throw new Error('Expected both snapshots to include last known rider_location');
+      }
+
+      const idx1 = s1.events.length;
+      const idx2 = s2.events.length;
+      const pingCoords = { lat: near.lat - 0.004, lng: near.lng };
+      await pingRider(rider, pingCoords);
+
+      const [loc1, loc2, eta1, eta2] = await Promise.all([
+        s1.waitForEvent((e) => e.event === 'location' && e.data.rider_id === rider.id, 5_000, 'order1 loc', idx1),
+        s2.waitForEvent((e) => e.event === 'location' && e.data.rider_id === rider.id, 5_000, 'order2 loc', idx2),
+        s1.waitForEvent((e) => e.event === 'eta' && e.data.stage === 'to_restaurant', 5_000, 'order1 eta', idx1),
+        s2.waitForEvent((e) => e.event === 'eta' && e.data.stage === 'to_restaurant', 5_000, 'order2 eta', idx2),
+      ]);
+      assertLocationPayload(loc1.data, 'order1 loc');
+      assertLocationPayload(loc2.data, 'order2 loc');
+      assertEtaPayload(eta1.data, 'order1 eta');
+      assertEtaPayload(eta2.data, 'order2 eta');
+
+      // Clean up both orders by delivering them so rider capacity resets to 0.
+      for (const o of [order1, order2]) {
+        await setOrderStatus(o.id, rider.token, 'PICKED_UP');
+        await setOrderStatus(o.id, rider.token, 'DELIVERED');
+      }
+      await Promise.all([s1.waitForClose(5_000), s2.waitForClose(5_000)]);
+
+      return 'both orders received snapshot last-known loc + live ping location & eta';
+    });
+
+    await runCheck('Location and ETA mark stale after 60s without a ping and clear on next ping', async () => {
+      const order = await createOrder({
+        customerToken: customer1.token,
+        restaurantId: restaurant.id,
+        deliveryLocation: delivery,
+      });
+
+      await pingRider(rider, { lat: near.lat - 0.005, lng: near.lng });
+      await sendPaymentWebhook(order.id, order.total);
+      await setOrderStatus(order.id, restaurant.token, 'ACCEPTED');
+      await setOrderStatus(order.id, restaurant.token, 'READY');
+      await acceptOrderViaDispatch(order, rider);
+
+      const stream = await openSseStream(`/api/orders/${order.id}/track`, {
+        token: customer1.token,
+      });
+      openStreams.push(stream);
+      const snap = await stream.waitForEvent((e) => e.event === 'snapshot', 5_000, 'stale test snapshot');
+      assertSnapshotPayload(snap.data, 'stale snapshot');
+      if (snap.data.rider_location?.stale !== false || snap.data.eta?.stale !== false) {
+        throw new Error(`Expected fresh snapshot before wait: ${JSON.stringify(snap.data)}`);
+      }
+
+      const idxBeforeStale = stream.events.length;
+      const staleLoc = await stream.waitForEvent(
+        (e) => e.event === 'location' && e.data.stale === true,
+        65_000,
+        'stale location after 60s',
+        idxBeforeStale,
+      );
+      assertLocationPayload(staleLoc.data, 'stale location');
+      const staleEta = await stream.waitForEvent(
+        (e) => e.event === 'eta' && e.data.stale === true,
+        5_000,
+        'stale eta after 60s',
+        idxBeforeStale,
+      );
+      assertEtaPayload(staleEta.data, 'stale eta');
+
+      const idxBeforeRecovery = stream.events.length;
+      await pingRider(rider, { lat: near.lat - 0.003, lng: near.lng });
+      const freshLoc = await stream.waitForEvent(
+        (e) => e.event === 'location' && e.data.stale === false,
+        5_000,
+        'fresh location clearing stale',
+        idxBeforeRecovery,
+      );
+      const freshEta = await stream.waitForEvent(
+        (e) => e.event === 'eta' && e.data.stale === false,
+        5_000,
+        'fresh eta clearing stale',
+        idxBeforeRecovery,
+      );
+      assertLocationPayload(freshLoc.data, 'fresh location');
+      assertEtaPayload(freshEta.data, 'fresh eta');
+
+      await setOrderStatus(order.id, rider.token, 'PICKED_UP');
+      await setOrderStatus(order.id, rider.token, 'DELIVERED');
+      await stream.waitForClose(5_000);
+
+      return 'marked stale after 60s (location + eta) and cleared on next ping';
+    });
+
+    console.log('\n--- Sample SSE Event Payloads ---');
+    if (samples.snapshot) console.log('sample snapshot:', JSON.stringify(samples.snapshot));
+    if (samples.location) console.log('sample location:', JSON.stringify(samples.location));
+    if (samples.eta) console.log('sample eta:', JSON.stringify(samples.eta));
   } finally {
     for (const s of openStreams) {
       if (s && s.ok && !s.closed) s.close();
@@ -743,17 +1094,7 @@ async function main() {
         body: { status: 'CANCELLED', reason: 'test-tracking cleanup' },
       }).catch(() => {});
     }
-    if (isLocalTarget && process.env.REDIS_URL && cleanupRiderIds.length > 0) {
-      const cleanupRedis = new Redis(process.env.REDIS_URL, { maxRetriesPerRequest: 1 });
-      try {
-        await cleanupRedis.zrem('riders:geo', ...cleanupRiderIds);
-        await cleanupRedis.del(...cleanupRiderIds.map((id) => `rider:seen:${id}`));
-      } catch {
-        // best-effort cleanup
-      } finally {
-        await cleanupRedis.quit().catch(() => cleanupRedis.disconnect());
-      }
-    }
+    await clearRiderGeo(cleanupRiderIds).catch(() => {});
   }
 
   const passed = results.filter((r) => r.passed).length;

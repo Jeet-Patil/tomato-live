@@ -267,6 +267,64 @@ export async function getOrderById({ user, orderId }) {
   return formatOrderRow(row);
 }
 
+/**
+ * Loads order state plus restaurant coordinates and accepted_at in a single query
+ * for SSE tracking and ETA calculation. Reuses GET /api/orders/:id access rules
+ * without changing the public GET /api/orders/:id JSON shape.
+ */
+export async function getOrderForTracking({ user, orderId }) {
+  const { rows } = await pool.query(
+    `SELECT o.id,
+            o.status,
+            o.total,
+            o.payment_status,
+            o.customer_id,
+            o.restaurant_id,
+            o.rider_id,
+            o.delivery_lat,
+            o.delivery_lng,
+            o.accepted_at,
+            o.created_at,
+            o.updated_at,
+            r.lat AS restaurant_lat,
+            r.lng AS restaurant_lng
+     FROM orders o
+     JOIN restaurants r ON r.id = o.restaurant_id
+     WHERE o.id = $1`,
+    [orderId],
+  );
+
+  const row = rows[0];
+  if (!row) {
+    throw AppError.notFound('Order not found', 'ORDER_NOT_FOUND');
+  }
+
+  if (!canAccessOrder(user, row)) {
+    throw AppError.forbidden('You do not have permission to view this order', 'FORBIDDEN');
+  }
+
+  return {
+    id: row.id,
+    status: row.status,
+    total: Number(row.total),
+    payment_status: row.payment_status,
+    customer_id: row.customer_id,
+    restaurant_id: row.restaurant_id,
+    rider_id: row.rider_id,
+    delivery_location: {
+      lat: row.delivery_lat,
+      lng: row.delivery_lng,
+    },
+    restaurant_location: {
+      lat: row.restaurant_lat,
+      lng: row.restaurant_lng,
+    },
+    accepted_at: row.accepted_at,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
 export async function transitionOrderStatus({ user, orderId, targetStatus, reason }) {
   const client = await pool.connect();
   let updatedOrder = null;

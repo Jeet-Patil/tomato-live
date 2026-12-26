@@ -15,6 +15,10 @@ export function riderLastSeenKey(riderId) {
   return `${RIDER_LAST_SEEN_PREFIX}${riderId}`;
 }
 
+export function riderLocationChannel(riderId) {
+  return `rider:${riderId}:location`;
+}
+
 /**
  * Atomically queries candidates within radius (nearest first), keeps only riders
  * whose rider:seen:<id> key still exists, and removes expired members from riders:geo.
@@ -79,8 +83,9 @@ function assertValidCoordinates(lat, lng) {
 }
 
 /**
- * Adds or updates one or more rider locations in Redis GEO and refreshes each
- * rider's 60-second online marker atomically in a single MULTI/EXEC round-trip.
+ * Adds or updates one or more rider locations in Redis GEO, refreshes each rider's
+ * 60-second online marker, and publishes `{lat, lng, recorded_at}` on
+ * `rider:<riderId>:location` — all atomically in a single MULTI/EXEC round-trip.
  *
  * Note: Redis GEOADD expects (longitude, latitude, member).
  */
@@ -89,12 +94,18 @@ export async function setRiderLocations(entries) {
 
   await ensureRedisConnected();
 
-  const now = String(Date.now());
+  const nowMs = Date.now();
+  const nowStr = String(nowMs);
+  const recordedAt = new Date(nowMs).toISOString();
   const multi = redis.multi();
 
   for (const { riderId, lat, lng } of entries) {
     multi.geoadd(RIDERS_GEO_KEY, lng, lat, riderId);
-    multi.set(riderLastSeenKey(riderId), now, 'EX', RIDER_LOCATION_TTL_SECONDS);
+    multi.set(riderLastSeenKey(riderId), nowStr, 'EX', RIDER_LOCATION_TTL_SECONDS);
+    multi.publish(
+      riderLocationChannel(riderId),
+      JSON.stringify({ lat, lng, recorded_at: recordedAt }),
+    );
   }
 
   const results = await withRedisTimeout(
@@ -109,6 +120,55 @@ export async function setRiderLocations(entries) {
   for (const [err] of results) {
     if (err) throw err;
   }
+}
+
+/**
+ * Reads a rider's last known position and freshness from Redis in a single MULTI/EXEC round-trip.
+ * Returns null if the rider has no stored position (never pinged or already pruned).
+ * If `rider:seen:<id>` has expired, returns the last known coordinates with `stale: true`.
+ */
+export async function getRiderLocation(riderId) {
+  await ensureRedisConnected();
+
+  const multi = redis.multi();
+  multi.geopos(RIDERS_GEO_KEY, riderId);
+  multi.get(riderLastSeenKey(riderId));
+
+  const results = await withRedisTimeout(
+    multi.exec(),
+    REDIS_OP_TIMEOUT_MS,
+    'Redis location read',
+  );
+  if (!results) {
+    throw new Error('Redis transaction returned no results');
+  }
+
+  const [geoErr, geoReply] = results[0];
+  const [seenErr, seenVal] = results[1];
+  if (geoErr) throw geoErr;
+  if (seenErr) throw seenErr;
+
+  const coord = Array.isArray(geoReply) ? geoReply[0] : null;
+  if (!coord || coord.length < 2) {
+    return null;
+  }
+
+  const lng = Number(coord[0]);
+  const lat = Number(coord[1]);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) {
+    return null;
+  }
+
+  const seenMs = seenVal !== null ? Number(seenVal) : NaN;
+  const isFresh = seenVal !== null && Number.isFinite(seenMs);
+
+  return {
+    rider_id: riderId,
+    lat,
+    lng,
+    recorded_at: isFresh ? new Date(seenMs).toISOString() : null,
+    stale: !isFresh,
+  };
 }
 
 /**

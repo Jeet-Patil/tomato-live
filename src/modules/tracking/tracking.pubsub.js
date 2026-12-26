@@ -6,6 +6,9 @@ import {
   redis,
   withRedisTimeout,
 } from '../../db/redis.js';
+import { riderLocationChannel } from '../riders/riderLocation.store.js';
+
+export { riderLocationChannel };
 
 export const PUBLISH_TIMEOUT_MS = 1_000;
 const SUBSCRIBE_TIMEOUT_MS = 2_000;
@@ -68,12 +71,12 @@ function notifyReconnectListeners() {
   }
 }
 
-function notifyChannelListeners(channel) {
+function notifyChannelListeners(channel, message) {
   const entry = channelEntries.get(channel);
   if (!entry) return;
   for (const listener of entry.listeners) {
     try {
-      listener();
+      listener(message);
     } catch (err) {
       console.error(`Error in tracking listener for ${channel}:`, err.message);
     }
@@ -156,8 +159,8 @@ function getOrCreateSubscriber() {
     console.error('Redis client error (tracking-sub):', err.message);
   });
 
-  client.on('message', (channel) => {
-    notifyChannelListeners(channel);
+  client.on('message', (channel, message) => {
+    notifyChannelListeners(channel, message);
   });
 
   client.on('ready', () => {
@@ -275,12 +278,11 @@ export function onTrackingReconnect(listener) {
 }
 
 /**
- * Subscribes a listener to `order:<orderId>:events` using reference counting on the
+ * Subscribes a listener to an arbitrary Redis channel using reference counting on the
  * single shared subscriber connection. Resolves only after Redis confirms SUBSCRIBE
  * (or immediately if already subscribed). Returns an idempotent unsubscribe function.
  */
-export async function subscribeOrderEvents(orderId, listener) {
-  const channel = orderEventsChannel(orderId);
+function subscribeChannel(channel, listener) {
   const entry = getOrCreateChannelEntry(channel);
   entry.listeners.add(listener);
 
@@ -314,31 +316,47 @@ export async function subscribeOrderEvents(orderId, listener) {
     });
   };
 
-  try {
-    await enqueueChannelOp(entry, async () => {
-      if (unsubscribed || entry.listeners.size === 0) return;
-      if (entry.isSubscribed && subscriber?.status === 'ready') return;
+  return enqueueChannelOp(entry, async () => {
+    if (unsubscribed || entry.listeners.size === 0) return;
+    if (entry.isSubscribed && subscriber?.status === 'ready') return;
 
-      const client = await ensureSubscriberConnected();
-      if (unsubscribed || entry.listeners.size === 0) return;
-      if (entry.isSubscribed && client.status === 'ready') return;
+    const client = await ensureSubscriberConnected();
+    if (unsubscribed || entry.listeners.size === 0) return;
+    if (entry.isSubscribed && client.status === 'ready') return;
 
-      await withRedisTimeout(
-        client.subscribe(channel),
-        SUBSCRIBE_TIMEOUT_MS,
-        `Redis subscribe ${channel}`,
-      );
-      entry.isSubscribed = true;
+    await withRedisTimeout(
+      client.subscribe(channel),
+      SUBSCRIBE_TIMEOUT_MS,
+      `Redis subscribe ${channel}`,
+    );
+    entry.isSubscribed = true;
+  })
+    .then(() => unsubscribe)
+    .catch((err) => {
+      entry.listeners.delete(listener);
+      if (entry.listeners.size === 0 && !entry.isSubscribed) {
+        channelEntries.delete(channel);
+      }
+      throw err;
     });
-  } catch (err) {
-    entry.listeners.delete(listener);
-    if (entry.listeners.size === 0 && !entry.isSubscribed) {
-      channelEntries.delete(channel);
-    }
-    throw err;
-  }
+}
 
-  return unsubscribe;
+/**
+ * Subscribes a listener to `order:<orderId>:events` using reference counting on the
+ * single shared subscriber connection. Resolves only after Redis confirms SUBSCRIBE
+ * (or immediately if already subscribed). Returns an idempotent unsubscribe function.
+ */
+export function subscribeOrderEvents(orderId, listener) {
+  return subscribeChannel(orderEventsChannel(orderId), listener);
+}
+
+/**
+ * Subscribes a listener to `rider:<riderId>:location` using reference counting on the
+ * single shared subscriber connection. Resolves only after Redis confirms SUBSCRIBE
+ * (or immediately if already subscribed). Returns an idempotent unsubscribe function.
+ */
+export function subscribeRiderLocation(riderId, listener) {
+  return subscribeChannel(riderLocationChannel(riderId), listener);
 }
 
 /**
