@@ -79,7 +79,7 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 | GET | `/api/riders/:id/offers` | Bearer JWT (`rider` own `:id` or `admin`) | verified live |
 | POST | `/api/riders/:id/location` | Bearer JWT (`rider` own `:id` only) | verified live |
 | POST | `/api/riders/:id/offers/:offerId/accept` | Bearer JWT (`rider` own `:id` only) | verified live |
-| GET | `/api/orders/:id/track` | Bearer JWT or `?access_token=` (same access rules as `GET /api/orders/:id`) | step 1 verified live; step 2 tested locally |
+| GET | `/api/orders/:id/track` | Bearer JWT or `?access_token=` (same access rules as `GET /api/orders/:id`) | verified live |
 
 Not yet implemented (required by `BRIEF.md`): `POST /api/support/ask`, OpenAPI `/docs`.
 
@@ -92,7 +92,7 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 | M2 | Order state machine & idempotent creation | verified live |
 | M3 | Rider locations (`POST /api/riders/:id/location`, atomic Redis store & nearby query) | verified live |
 | M4 | Async dispatch worker, 30s offers, safe accept | verified live |
-| M5 | Realtime tracking (step 1 status/heartbeat `verified live`; step 2 rider location & ETA `tested locally`) | tested locally |
+| M5 | Realtime tracking (SSE status, heartbeats, live rider location & ETA) | verified live |
 | M6 | Signed, idempotent payment webhook (replay returns `409 DUPLICATE_EVENT`) | verified live |
 | M7 | Grounded AI support (`POST /api/support/ask`) + delay classification | not started |
 | G1 | Integration tests for dispatch races (`scripts/test-dispatch.js`, `scripts/test-accept.js`; `test-accept.js` passed live, `test-dispatch.js` tested locally) | tested locally |
@@ -123,4 +123,4 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 - **Dispatch worker persistent connection:** Uses a dedicated Redis blocking connection on the free tier; recovery sweeps run only while orders (`READY` ≤ 1 hour, no rider) or `PENDING` offers exist.
 
 ## 10. Next Task
-Confirm Render deploy for M5 step 2 (rider location & ETA on `GET /api/orders/:id/track`), verify live, then build AI support (`POST /api/support/ask`, M7) and OpenAPI `/docs`.
+Build AI support (`POST /api/support/ask`, M7) and OpenAPI `/docs`.
