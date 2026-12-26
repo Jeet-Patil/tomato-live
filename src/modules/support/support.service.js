@@ -48,9 +48,32 @@ async function resolveTargetOrderId({ user, orderId }) {
   return rows[0].id;
 }
 
-function logFallback(reason, statusCode = null) {
+function getLatestCancelReason(timeline) {
+  if (!Array.isArray(timeline)) return null;
+  for (let i = timeline.length - 1; i >= 0; i -= 1) {
+    const ev = timeline[i];
+    if (
+      ev?.to_status === 'CANCELLED' &&
+      typeof ev.reason === 'string' &&
+      ev.reason.trim().length > 0
+    ) {
+      return ev.reason.trim();
+    }
+  }
+  return null;
+}
+
+function logGeminiSuccess({ latencyMs, rounds, toolCallsCount }) {
+  console.info(
+    `Support Gemini ok: ms=${latencyMs} rounds=${rounds} tool_calls=${toolCallsCount}`,
+  );
+}
+
+function logFallback(reason, { statusCode = null, latencyMs = null, rounds = null } = {}) {
   const statusPart = Number.isInteger(statusCode) ? ` status=${statusCode}` : '';
-  console.warn(`Support Gemini fallback: reason=${reason}${statusPart}`);
+  const latencyPart = Number.isFinite(latencyMs) ? ` ms=${latencyMs}` : '';
+  const roundsPart = Number.isInteger(rounds) ? ` rounds=${rounds}` : '';
+  console.warn(`Support Gemini fallback: reason=${reason}${statusPart}${latencyPart}${roundsPart}`);
 }
 
 export async function askSupport({
@@ -115,11 +138,15 @@ export async function askSupport({
   });
 
   if (geminiResult.ok) {
+    const cancelReason =
+      order.status === 'CANCELLED' ? getLatestCancelReason(timeline) : null;
     const guarded = guardAnswer({
       answer: geminiResult.answer,
       realStatus: order.status,
+      cancelReason,
     });
     if (guarded.ok) {
+      logGeminiSuccess(geminiResult);
       return {
         order_id: order.id,
         answer: guarded.answer,
@@ -129,11 +156,28 @@ export async function askSupport({
       };
     }
 
-    logFallback(guarded.reason);
-    onFallback?.({ reason: guarded.reason, statusCode: null });
+    logFallback(guarded.reason, {
+      latencyMs: geminiResult.latencyMs,
+      rounds: geminiResult.rounds,
+    });
+    onFallback?.({
+      reason: guarded.reason,
+      statusCode: null,
+      latencyMs: geminiResult.latencyMs,
+      rounds: geminiResult.rounds,
+    });
   } else {
-    logFallback(geminiResult.reason, geminiResult.statusCode);
-    onFallback?.({ reason: geminiResult.reason, statusCode: geminiResult.statusCode });
+    logFallback(geminiResult.reason, {
+      statusCode: geminiResult.statusCode,
+      latencyMs: geminiResult.latencyMs,
+      rounds: geminiResult.rounds,
+    });
+    onFallback?.({
+      reason: geminiResult.reason,
+      statusCode: geminiResult.statusCode,
+      latencyMs: geminiResult.latencyMs,
+      rounds: geminiResult.rounds,
+    });
   }
 
   const answer = buildTemplateAnswer({ question, facts });

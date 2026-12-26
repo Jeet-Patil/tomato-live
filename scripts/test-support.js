@@ -431,6 +431,37 @@ async function runUnitTests() {
       const res = guardAnswer({ answer: text, realStatus });
       assertEqual(res.ok, true, `should allow "${text}" on ${realStatus} (got ${res.reason})`);
     }
+
+    // CANCELLED with a cancellation reason: must include the exact reason (case-insensitive).
+    const missingReason = guardAnswer({
+      answer: 'Your order is CANCELLED and payment was refunded.',
+      realStatus: 'CANCELLED',
+      cancelReason: 'Changed my mind',
+    });
+    assertEqual(missingReason.ok, false, 'omitted cancel reason rejected');
+    assertEqual(missingReason.reason, 'missing_cancel_reason', 'missing cancel reason code');
+
+    const rewordedReason = guardAnswer({
+      answer: 'Your order is CANCELLED because you decided not to proceed. Payment is REFUNDED.',
+      realStatus: 'CANCELLED',
+      cancelReason: 'Changed my mind',
+    });
+    assertEqual(rewordedReason.ok, false, 'reworded cancel reason rejected');
+    assertEqual(rewordedReason.reason, 'missing_cancel_reason', 'reworded cancel reason code');
+
+    const exactReasonCaseInsensitive = guardAnswer({
+      answer: 'Your order is CANCELLED (reason: changed my mind). Payment status is REFUNDED.',
+      realStatus: 'CANCELLED',
+      cancelReason: 'Changed my mind',
+    });
+    assertEqual(exactReasonCaseInsensitive.ok, true, 'exact cancel reason allowed case-insensitively');
+
+    const noReasonOnCancelled = guardAnswer({
+      answer: 'Your order is CANCELLED.',
+      realStatus: 'CANCELLED',
+      cancelReason: null,
+    });
+    assertEqual(noReasonOnCancelled.ok, true, 'null cancelReason does not reject');
     return 'all guard cases ok';
   });
 
@@ -628,6 +659,12 @@ async function runUnitTests() {
   });
 }
 
+function logAskSource(label, res) {
+  if (res?.body && typeof res.body.source === 'string') {
+    console.log(`  [ask ${label}] source=${res.body.source}`);
+  }
+}
+
 async function runApiTests() {
   const adminEmail = process.env.SEED_ADMIN_EMAIL || 'admin@tomato.local';
   const adminPassword = process.env.SEED_ADMIN_PASSWORD;
@@ -805,6 +842,7 @@ async function runApiTests() {
         body: { order_id: lifecycleOrder.id, question: 'Where is this order?' },
       });
       assertEqual(askAdmin.status, 200, 'admin allowed');
+      logAskSource('admin', askAdmin);
       assertNoSensitiveFields(askAdmin.body, 'admin ask response');
       return '403 matches GET /api/orders/:id, admin allowed';
     });
@@ -816,6 +854,7 @@ async function runApiTests() {
         body: { question: 'Where is my order?' }, // also tests default latest active order!
       });
       assertEqual(askPlaced.status, 200, 'PLACED status');
+      logAskSource('PLACED', askPlaced);
       assertExactKeys(askPlaced.body, ['order_id', 'answer', 'facts', 'delay', 'source'], 'ask response keys');
       assertEqual(askPlaced.body.order_id, lifecycleOrder.id, 'defaulted to active order');
       assertTrue(askPlaced.body.source === 'gemini' || askPlaced.body.source === 'template', 'valid source');
@@ -830,6 +869,7 @@ async function runApiTests() {
         body: { order_id: lifecycleOrder.id, question: 'Why is it waiting?' },
       });
       assertEqual(askPaid.status, 200, 'paid PLACED status');
+      logAskSource('PLACED_PAID', askPaid);
       assertTrue(askPaid.body.source === 'gemini' || askPaid.body.source === 'template', 'paid valid source');
       assertEqual(askPaid.body.facts.status.payment_status, 'SUCCEEDED', 'payment SUCCEEDED');
       assertTrue(/\bplaced\b/i.test(askPaid.body.answer), 'paid answer includes PLACED');
@@ -843,6 +883,7 @@ async function runApiTests() {
         token: custA.token,
         body: { order_id: lifecycleOrder.id, question: 'When will it arrive?' },
       });
+      logAskSource('ACCEPTED', askAccepted);
       assertTrue(askAccepted.body.source === 'gemini' || askAccepted.body.source === 'template', 'accepted valid source');
       assertEqual(askAccepted.body.facts.status.status, 'ACCEPTED', 'facts ACCEPTED');
       assertTrue(/\b(accepted|preparing|being prepared)\b/i.test(askAccepted.body.answer), 'answer matches ACCEPTED');
@@ -868,6 +909,7 @@ async function runApiTests() {
         token: custA.token,
         body: { order_id: lifecycleOrder.id, question: 'Where is my order?' },
       });
+      logAskSource('READY', askReady);
       assertTrue(askReady.body.source === 'gemini' || askReady.body.source === 'template', 'ready valid source');
       assertEqual(askReady.body.facts.status.status, 'READY', 'facts READY');
       assertEqual(askReady.body.facts.status.rider_assigned, true, 'rider assigned');
@@ -883,6 +925,7 @@ async function runApiTests() {
         token: custA.token,
         body: { order_id: lifecycleOrder.id, question: 'ETA please' },
       });
+      logAskSource('PICKED_UP', askPickedUp);
       assertTrue(askPickedUp.body.source === 'gemini' || askPickedUp.body.source === 'template', 'picked_up valid source');
       assertEqual(askPickedUp.body.facts.status.status, 'PICKED_UP', 'facts PICKED_UP');
       assertEqual(askPickedUp.body.facts.eta.stage, 'to_customer', 'eta stage to_customer');
@@ -897,6 +940,7 @@ async function runApiTests() {
         token: custA.token,
         body: { order_id: lifecycleOrder.id, question: 'Where is my order?' },
       });
+      logAskSource('DELIVERED', askDelivered);
       assertTrue(askDelivered.body.source === 'gemini' || askDelivered.body.source === 'template', 'delivered valid source');
       assertEqual(askDelivered.body.facts.status.status, 'DELIVERED', 'facts DELIVERED');
       assertEqual(askDelivered.body.facts.eta, null, 'DELIVERED eta null');
@@ -923,6 +967,7 @@ async function runApiTests() {
         body: { question: 'Why was my order cancelled?' },
       });
       assertEqual(askCancelled.status, 200, 'ask cancelled');
+      logAskSource('CANCELLED', askCancelled);
       assertTrue(askCancelled.body.source === 'gemini' || askCancelled.body.source === 'template', 'cancelled valid source');
       assertEqual(askCancelled.body.order_id, cancelOrder.id, 'latest terminal order picked');
       assertEqual(askCancelled.body.facts.status.status, 'CANCELLED', 'status CANCELLED');
@@ -930,10 +975,10 @@ async function runApiTests() {
       assertEqual(askCancelled.body.facts.eta, null, 'CANCELLED eta null');
       assertEqual(askCancelled.body.delay.reason_code, 'NOT_APPLICABLE', 'CANCELLED NOT_APPLICABLE');
       assertTrue(/\bcancel(?:l)?ed\b/i.test(askCancelled.body.answer), 'answer mentions CANCELLED');
-      assertTrue(/changed my mind/i.test(askCancelled.body.answer), 'answer includes cancel reason');
-      assertTrue(/refund/i.test(askCancelled.body.answer), 'answer mentions refund');
+      assertTrue(/changed my mind/i.test(askCancelled.body.answer), `answer includes cancel reason (source=${askCancelled.body.source}, answer=${JSON.stringify(askCancelled.body.answer)})`);
+      assertTrue(/refund/i.test(askCancelled.body.answer), `answer mentions refund (source=${askCancelled.body.source}, answer=${JSON.stringify(askCancelled.body.answer)})`);
       assertNoSensitiveFields(askCancelled.body, 'CANCELLED response');
-      return 'CANCELLED with refund + reason verified';
+      return `CANCELLED with refund + reason verified (source=${askCancelled.body.source})`;
     });
 
     if (pool) {

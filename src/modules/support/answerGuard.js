@@ -100,7 +100,7 @@ function isContradictingMatch({ text, match, mentionedStatus, realStatus }) {
  * Validates a model-generated support answer against the verified current order status.
  * Returns `{ ok: true, answer }` or `{ ok: false, reason, claimed_status? }`.
  */
-export function guardAnswer({ answer, realStatus }) {
+export function guardAnswer({ answer, realStatus, cancelReason = null }) {
   if (typeof answer !== 'string') {
     return { ok: false, reason: 'empty_answer' };
   }
@@ -112,6 +112,16 @@ export function guardAnswer({ answer, realStatus }) {
 
   if (trimmed.length > MAX_ANSWER_LENGTH) {
     return { ok: false, reason: 'answer_too_long' };
+  }
+
+  if (
+    realStatus === 'CANCELLED' &&
+    typeof cancelReason === 'string' &&
+    cancelReason.trim().length > 0
+  ) {
+    if (!trimmed.toLowerCase().includes(cancelReason.trim().toLowerCase())) {
+      return { ok: false, reason: 'missing_cancel_reason' };
+    }
   }
 
   if (!realStatus || !(realStatus in ORDER_STAGE_RANK)) {
