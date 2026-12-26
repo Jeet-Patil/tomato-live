@@ -13,7 +13,7 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - **Cache / Queue:** Render Key Value (Redis-compatible) via `ioredis` + BullMQ (`bullmq` v6).
 - **Process model:** Single Render free web service (Singapore) running both the Express API and the in-process BullMQ worker.
 - **Live URL:** `https://tomato-live-lb71.onrender.com`
-- **Entrypoint / scripts:** `src/server.js` (`npm start`, `npm run dev`, `npm run migrate`, `npm run seed`).
+- **Entrypoint / scripts:** `src/server.js` (`npm start`, `npm run dev`, `npm run migrate`, `npm run seed`, `npm run simulate`).
 
 ## 3. Folder Structure
 - `src/app.js` — Express app factory (`/ping`, `/openapi.json`, `/docs`, `/health`, `/api/payments` before `express.json()`, `/api/auth`, `/api/orders` + tracking SSE route, `/api/riders`, `/api/support`, conditional `/api/eval`, error handlers).
@@ -41,6 +41,7 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - `scripts/test-support.js` — Unit + API + smoke tests for delay reason boundaries, grounded templates, output guard, fake Gemini client (SDK contract, all fallbacks, 403-before-model, prompt injection), tool access checks, auth/validation/ownership, missing `order_id`, full lifecycle, cancelled/delivered orders, admin-only `/delays`, and one real Gemini smoke test.
 - `src/modules/docs/` — OpenAPI 3.0.3 specification and Swagger UI routes: `openapi.js` (pure JS object covering all 15 mounted API endpoints, relative server URL `/`, Bearer & `?access_token=` auth, `Idempotency-Key`, `X-Signature` HMAC format, SSE event payloads, conditional `/api/eval/actors` note, no DB/Redis/secret imports) and `docs.routes.js` (serves `/docs` with trailing-slash redirect for asset resolution and `/openapi.json` without auth).
 - `scripts/test-docs.js` — OpenAPI docs verification script (takes `BASE_URL`): verifies `/docs`, `/docs/swagger-ui-init.js`, `/docs/swagger-ui.css`, and `/openapi.json` load without auth, validates OpenAPI 3 structure and `$ref`s, checks exact route/method parity against `src/app.js` and `*.routes.js`, checks contract details, and verifies no real secret literals appear.
+- `scripts/simulate.js` — G2 load/concurrency simulator (`npm run simulate`, env: `BASE_URL`, `PAYMENT_WEBHOOK_SECRET`, `ORDERS=200`, `RIDERS=100`, `DURATION_SECONDS=120`, `MAX_RUNTIME_SECONDS=420`): public API only (eval hook for actors), moving riders (5s pings, 2s offer polls, pickup/deliver delays), bounded concurrency, request timeouts, 10s progress lines, 60s stall abort, guaranteed report on all exit paths including Ctrl+C, verifies zero double accepts/multi-rider orders/capacity breaches/5xx.
 
 ## 4. Decisions and Reasons
 - **`GET /ping` never touches DB or Redis:** Safe for Render health checks / uptime pings so Neon can scale to zero.
@@ -71,8 +72,8 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 | Method | Path | Auth | Status |
 |---|---|---|---|
 | GET | `/ping` | None | verified live (no DB/Redis) |
-| GET | `/docs` | None | tested locally (Swagger UI, no DB/Redis; redirects `/docs` → `/docs/`) |
-| GET | `/openapi.json` | None | tested locally (raw OpenAPI 3.0.3 JSON, no DB/Redis) |
+| GET | `/docs` | None | verified live (`test-docs.js` 5/5, commit `0a90978`) |
+| GET | `/openapi.json` | None | verified live (`test-docs.js` 5/5, commit `0a90978`) |
 | GET | `/health` | None | verified live (checks Postgres + Redis) |
 | POST | `/api/auth/register` | None (rejects `admin`) | verified live |
 | POST | `/api/auth/login` | None | verified live |
@@ -101,9 +102,9 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 | M5 | Realtime tracking (SSE status, heartbeats, live rider location & ETA) | verified live |
 | M6 | Signed, idempotent payment webhook (replay returns `409 DUPLICATE_EVENT`) | verified live |
 | M7 | Grounded AI support (`POST /api/support/ask` with `@google/genai` tool-calling + template fallback) & delay classification (`GET /api/support/delays`) | verified live (`test-support.js` 18/18 on Render, commit `6dd2455`) |
-| Docs | OpenAPI 3.0.3 spec (`/openapi.json`) & Swagger UI (`/docs`) | tested locally (`scripts/test-docs.js` 5/5) |
+| Docs | OpenAPI 3.0.3 spec (`/openapi.json`) & Swagger UI (`/docs`) | verified live (`scripts/test-docs.js` 5/5, commit `0a90978`) |
 | G1 | Integration tests for dispatch races (`scripts/test-dispatch.js`, `scripts/test-accept.js`; `test-accept.js` passed live, `test-dispatch.js` tested locally) | tested locally |
-| G2 | Simulator script (200 orders, 100 moving riders) | not started |
+| G2 | Simulator script (`scripts/simulate.js`, `npm run simulate`; 200 orders/100 riders default) | tested locally (20/10: 20/20 delivered; 200/100: 200/200 delivered; 300/100: 226 assigned/205 delivered/74 unassigned at drain timeout; 0 double assignments, 0 capacity breaches, 0 5xx) |
 | Bonus | Batching (2 orders/route), surge-aware dispatch, rate limiting | not started |
 
 ## 8. Environment Variable Names Only
@@ -125,9 +126,10 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 - **Migrations run in transactions:** `migrate.js` cannot run non-transactional DDL (`CREATE INDEX CONCURRENTLY`), and runs on every boot once `.sql` files exist.
 - **`NUMERIC(12,2)` returned as string by `pg`:** Serialize `total`/`amount` explicitly when building order/payment responses (`BRIEF.md` expects order JSON to include `id`, `status`, `total`).
 - **No `updated_at` trigger:** Queries must explicitly set `updated_at = NOW()`.
-- **No `README.md` or automated test runner wiring:** `package.json` `"test"` script exits 1, `"main"` is still `"index.js"`, and `README.md` (expected by `BRIEF.md` for tracking docs) does not exist yet (`scripts/test-orders.js`, `scripts/test-status.js`, `scripts/test-payments.js`, `scripts/test-locations.js`, `scripts/test-dispatch.js`, `scripts/test-accept.js`, `scripts/test-eta.js`, `scripts/test-tracking.js`, `scripts/test-support.js`, and `scripts/test-docs.js` exist for manual/CI runs against a running server).
+- **Default `pg.Pool` size & sequential DB round-trips under 100+ polling riders:** `src/db/postgres.js` omits `max` (defaults to `10` connections shared by API + BullMQ worker `concurrency: 5`). Under `scripts/simulate.js` (local → remote Neon Singapore), `GET /api/riders/:id/offers` (1 query/poll × 100 riders every 2s), `dispatchOrder()` (min 8–9 sequential queries + Redis call mid-transaction + 2 queries per skipped candidate), and `acceptOffer()` (10–11 sequential queries) saturate the pool: at 300 orders/120s, `READY-to-offer` hit p50 `19.4s` (p95 `42.9s`), leaving 74 orders unassigned at drain timeout, while Redis-only `POST /api/riders/:id/location` stayed p50 `2ms`. Zero double assignments, capacity breaches, or 5xx occurred.
+- **No `README.md` or automated test runner wiring:** `package.json` `"test"` script exits 1, `"main"` is still `"index.js"`, and `README.md` (expected by `BRIEF.md` for tracking docs) does not exist yet (`scripts/test-orders.js`, `scripts/test-status.js`, `scripts/test-payments.js`, `scripts/test-locations.js`, `scripts/test-dispatch.js`, `scripts/test-accept.js`, `scripts/test-eta.js`, `scripts/test-tracking.js`, `scripts/test-support.js`, `scripts/test-docs.js`, and `scripts/simulate.js` exist for manual/CI runs against a running server).
 - **Startup bcrypt cost:** `auth.service.js` runs `bcrypt.hashSync` once at module load for `DUMMY_PASSWORD_HASH`.
 - **Dispatch worker persistent connection:** Uses a dedicated Redis blocking connection on the free tier; recovery sweeps run only while orders (`READY` ≤ 1 hour, no rider) or `PENDING` offers exist.
 
 ## 10. Next Task
-Verify `/docs` and `/openapi.json` live on Render (`scripts/test-docs.js`), add `README.md` (documenting SSE tracking channel and API overview), then build G2 simulator script (200 orders, 100 moving riders) / Bonus features.
+Add `README.md` (documenting SSE tracking channel and API overview), optionally optimize `pg.Pool` size / dispatch & accept round-trips / rider offer polling cache, and implement Bonus features.
