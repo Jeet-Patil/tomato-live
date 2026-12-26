@@ -156,7 +156,7 @@ runCheck('Rider assigned, not picked up uses max(prep, rider->rest) + rest->cust
   return `near=${etaNear.seconds}s < far=${etaFar.seconds}s, prep_dom=${etaPrepDom.seconds}s`;
 });
 
-runCheck('Unknown rider location falls back to no-rider formula; stale keeps position and sets stale=true', () => {
+runCheck('Unknown rider location keeps rider stage with stale=true; stale location uses last known position', () => {
   const restToCust = travelSeconds(REST, CUST);
   const nearToRest = travelSeconds(RIDER_NEAR, REST);
   const order = {
@@ -169,16 +169,16 @@ runCheck('Unknown rider location falls back to no-rider formula; stale keeps pos
   };
 
   const etaUnknown = calculateEta({ order, riderLocation: null, now: NOW });
-  assertEqual(etaUnknown.stage, 'finding_rider', 'unknown stage');
-  assertEqual(etaUnknown.stale, false, 'unknown stale');
-  assertEqual(etaUnknown.seconds, Math.round(300 + restToCust), 'unknown fallback seconds');
+  assertEqual(etaUnknown.stage, 'to_restaurant', 'unknown stage');
+  assertEqual(etaUnknown.stale, true, 'unknown stale');
+  assertEqual(etaUnknown.seconds, Math.round(300 + restToCust), 'unknown keeps no-rider estimate');
 
   const etaStale = calculateEta({ order, riderLocation: { ...RIDER_NEAR, stale: true }, now: NOW });
   assertEqual(etaStale.stage, 'to_restaurant', 'stale stage');
   assertEqual(etaStale.stale, true, 'stale flag');
   assertEqual(etaStale.seconds, Math.round(nearToRest + restToCust), 'stale uses last known position');
 
-  return `unknown=${etaUnknown.seconds}s (finding_rider), stale=${etaStale.seconds}s (stale=true)`;
+  return `unknown=${etaUnknown.seconds}s (to_restaurant, stale=true), stale=${etaStale.seconds}s (stale=true)`;
 });
 
 runCheck('PICKED_UP uses rider->cust and stage to_customer (with stale & unknown fallback)', () => {
@@ -204,11 +204,11 @@ runCheck('PICKED_UP uses rider->cust and stage to_customer (with stale & unknown
   assertEqual(etaStale.seconds, Math.round(riderToCust), 'stale seconds');
 
   const etaUnknown = calculateEta({ order, riderLocation: null, now: NOW });
-  assertEqual(etaUnknown.stage, 'finding_rider', 'unknown fallback stage');
-  assertEqual(etaUnknown.stale, false, 'unknown fallback stale');
-  assertEqual(etaUnknown.seconds, Math.round(300 + restToCust), 'unknown fallback seconds');
+  assertEqual(etaUnknown.stage, 'to_customer', 'unknown fallback stage');
+  assertEqual(etaUnknown.stale, true, 'unknown fallback stale');
+  assertEqual(etaUnknown.seconds, Math.round(restToCust), 'unknown fallback uses restaurant->customer');
 
-  return `picked_up=${etaLive.seconds}s (to_customer), fallback=${etaUnknown.seconds}s`;
+  return `picked_up=${etaLive.seconds}s (to_customer), unknown=${etaUnknown.seconds}s (to_customer, stale=true)`;
 });
 
 runCheck('DELIVERED and CANCELLED return null', () => {

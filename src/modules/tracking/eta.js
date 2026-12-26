@@ -93,17 +93,27 @@ export function calculateEta({ order, riderLocation = null, now = Date.now() }) 
   let stage;
   let stale = false;
 
-  if (order.status === 'PICKED_UP' && hasLocation) {
-    rawSeconds = travelSeconds(riderLocation, customer);
+  if (order.status === 'PICKED_UP' && hasRider) {
+    if (hasLocation) {
+      rawSeconds = travelSeconds(riderLocation, customer);
+      stale = Boolean(riderLocation.stale);
+    } else {
+      rawSeconds = travelSeconds(restaurant, customer);
+      stale = true;
+    }
     stage = 'to_customer';
-    stale = Boolean(riderLocation.stale);
-  } else if (hasRider && hasLocation) {
+  } else if (hasRider) {
     const prep = prepRemainingSeconds(order, nowMs);
-    const riderToRestaurant = travelSeconds(riderLocation, restaurant);
     const restaurantToCustomer = travelSeconds(restaurant, customer);
-    rawSeconds = Math.max(prep, riderToRestaurant) + restaurantToCustomer;
+    if (hasLocation) {
+      const riderToRestaurant = travelSeconds(riderLocation, restaurant);
+      rawSeconds = Math.max(prep, riderToRestaurant) + restaurantToCustomer;
+      stale = Boolean(riderLocation.stale);
+    } else {
+      rawSeconds = Math.max(prep, ETA_CONSTANTS.ASSIGNMENT_WAIT_SECONDS) + restaurantToCustomer;
+      stale = true;
+    }
     stage = 'to_restaurant';
-    stale = Boolean(riderLocation.stale);
   } else {
     const prep = prepRemainingSeconds(order, nowMs);
     const restaurantToCustomer = travelSeconds(restaurant, customer);
