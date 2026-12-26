@@ -1,6 +1,7 @@
 import express from 'express';
 import { env } from './config/env.js';
 import authRouter from './modules/auth/auth.routes.js';
+import docsRouter, { serveOpenApiJson } from './modules/docs/docs.routes.js';
 import evalRouter from './modules/eval/eval.routes.js';
 import ordersRouter from './modules/orders/orders.routes.js';
 import paymentsRouter from './modules/payments/payments.routes.js';
@@ -17,6 +18,10 @@ export function createApp() {
   app.get('/ping', (_req, res) => {
     res.status(200).json({ status: 'ok' });
   });
+
+  // OpenAPI docs & raw spec: no auth, no DB or Redis access.
+  app.get('/openapi.json', serveOpenApiJson);
+  app.use('/docs', docsRouter);
 
   // Mount payment webhooks before express.json() so raw request bytes are preserved for HMAC verification.
   app.use('/api/payments', paymentsRouter);
