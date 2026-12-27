@@ -98,6 +98,8 @@ Seeded by `src/db/seed.js`. All three non-admin demo logins were verified agains
 | Bonus: Batching (2 orders/route) | not started | Not implemented |
 | Bonus: Surge-aware dispatch | not started | Not implemented |
 
+To see rate limiting: `curl -i -X POST https://tomato-live-lb71.onrender.com/api/auth/login -H "Content-Type: application/json" -d "{}"` (the `X-RateLimit-*` headers appear on the 400 response).
+
 ## Endpoints
 
 Full request/response schemas and error examples are at `/docs` (`/openapi.json`).

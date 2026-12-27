@@ -14,6 +14,11 @@ import { errorHandler, notFoundHandler } from './shared/errorHandler.js';
 export function createApp() {
   const app = express();
 
+  // Root redirect: sends visitors straight to interactive API docs (no DB or Redis access).
+  app.get('/', (_req, res) => {
+    res.redirect(302, '/docs');
+  });
+
   // Liveness endpoint: touches no database or Redis (safe for Render health checks / uptime pings).
   app.get('/ping', (_req, res) => {
     res.status(200).json({ status: 'ok' });

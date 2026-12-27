@@ -10,7 +10,7 @@ const repoRoot = join(__dirname, '..');
 
 const HTTP_METHODS = new Set(['get', 'post', 'put', 'patch', 'delete', 'options', 'head']);
 
-// Routes mounted in src/app.js (excluding documentation endpoints /docs and /openapi.json).
+// Routes mounted in src/app.js (excluding documentation endpoints /docs, /openapi.json, and root redirect GET /).
 // Express :param segments are normalized to OpenAPI {param} syntax.
 const EXPECTED_ROUTES = [
   'GET /ping',
@@ -60,11 +60,12 @@ function discoverRoutesFromSource() {
     }
   }
 
-  // Direct app.<method>('/path', ...) excluding /openapi.json
+  // Direct app.<method>('/path', ...) excluding /openapi.json and GET / redirect
   const appRouteRe = /app\.(get|post|put|patch|delete)\(\s*['"]([^'"]+)['"]/g;
   while ((match = appRouteRe.exec(appSrc)) !== null) {
     const [, method, routePath] = match;
     if (routePath === '/openapi.json') continue;
+    if (method.toLowerCase() === 'get' && routePath === '/') continue;
     discovered.add(`${method.toUpperCase()} ${expressToOpenApiPath(routePath)}`);
   }
 
