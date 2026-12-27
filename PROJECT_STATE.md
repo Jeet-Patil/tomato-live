@@ -77,8 +77,8 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 | GET | `/docs` | None | verified live (`test-docs.js` 5/5, commit `0a90978`) |
 | GET | `/openapi.json` | None | verified live (`test-docs.js` 5/5, commit `0a90978`) |
 | GET | `/health` | None | verified live (checks Postgres + Redis) |
-| POST | `/api/auth/register` | None (rejects `admin`; 60/min/IP) | verified live (rate limit tested locally) |
-| POST | `/api/auth/login` | None (100/min/IP) | verified live (rate limit tested locally) |
+| POST | `/api/auth/register` | None (rejects `admin`; 60/min/IP) | verified live (commit `35fef5e`) |
+| POST | `/api/auth/login` | None (100/min/IP) | verified live (commit `35fef5e`) |
 | POST | `/api/eval/actors` | None (only if `ENABLE_EVAL_HOOKS=true`) | verified live (`201`) |
 | POST | `/api/orders` | Bearer JWT (`customer`) + `Idempotency-Key` | verified live |
 | GET | `/api/orders/:id` | Bearer JWT (owner customer, restaurant, assigned rider, or `admin`) | verified live |
@@ -89,7 +89,7 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 | POST | `/api/riders/:id/offers/:offerId/accept` | Bearer JWT (`rider` own `:id` only) | verified live |
 | GET | `/api/orders/:id/track` | Bearer JWT or `?access_token=` (same access rules as `GET /api/orders/:id`) | verified live |
 
-| POST | `/api/support/ask` | Bearer JWT (`customer` or `admin`; 60/min/user) | verified live (`test-support.js` 18/18 on Render, commit `6dd2455`; rate limit tested locally) |
+| POST | `/api/support/ask` | Bearer JWT (`customer` or `admin`; 60/min/user) | verified live (`test-support.js` 18/18 on Render, commit `6dd2455`; rate limit verified live, commit `35fef5e`) |
 | GET | `/api/support/delays` | Bearer JWT (`admin` only) | verified live (`test-support.js` 18/18 on Render, commit `6dd2455`) |
 
 ## 7. Feature Status
@@ -107,7 +107,7 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 | Docs | OpenAPI 3.0.3 spec (`/openapi.json`) & Swagger UI (`/docs`) | verified live (`scripts/test-docs.js` 5/5, commit `0a90978`) |
 | G1 | Integration tests for dispatch races (`scripts/test-dispatch.js`, `scripts/test-accept.js`; `test-accept.js` passed live, `test-dispatch.js` tested locally) | tested locally |
 | G2 | Simulator script (`scripts/simulate.js`, `npm run simulate`; 200 orders/100 riders default) | verified live (commit `237a57d`; Render `ORDERS=300 RIDERS=100 DURATION_SECONDS=120`, run `0ef23719`: 300/300 delivered, 0 double assignments, 0 capacity breaches, 0 5xx, READY-to-offer p50 `1082ms` / p95 `2050ms`, READY-to-accept p95 `2246ms`) |
-| Bonus | Rate limiting (`POST /api/auth/login`, `POST /api/auth/register`, `POST /api/support/ask`) | tested locally |
+| Bonus | Rate limiting (`POST /api/auth/login`, `POST /api/auth/register`, `POST /api/support/ask`) | verified live (commit `35fef5e`) |
 | Bonus | Batching (2 orders/route), surge-aware dispatch | not started |
 
 ## 8. Environment Variable Names Only
@@ -137,4 +137,4 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 - **Dispatch worker persistent connection:** Uses a dedicated Redis blocking connection on the free tier; recovery sweeps run only while orders (`READY` ≤ 1 hour, no rider) or `PENDING` offers exist.
 
 ## 10. Next Task
-Deploy rate limiting changes, verify live (including `/docs`, `/openapi.json`, and `X-RateLimit-*` headers), and run final submission checks.
+Submit.

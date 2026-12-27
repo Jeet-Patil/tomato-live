@@ -412,6 +412,10 @@ No other routes are rate limited (including `/api/support/delays`, orders, rider
 - **Client IP:** uses `CF-Connecting-IP` when it is a single valid IP (`net.isIP`), otherwise falls back to `req.ip` (`trust proxy` is not enabled and `X-Forwarded-For` is never read). This is safe only behind a proxy that sets `CF-Connecting-IP`.
 - **Purpose:** the defaults are deliberately generous so automated test runs stay comfortably below them; they only slightly slow password guessing.
 - **Headers & 429 response:** limited routes return `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` (seconds). Requests over the limit return `429` with `Retry-After` and `{ "error": { "code": "RATE_LIMITED", "message": "...", "details": { "retryAfterSeconds": <seconds> } } }`.
+- **Quick live check** (the `X-RateLimit-*` headers appear on the `400` response without creating users):
+  ```bash
+  curl -i -X POST https://tomato-live-lb71.onrender.com/api/auth/login -H "Content-Type: application/json" -d "{}"
+  ```
 - **Testing:** start a local server with all three limits set to `5` (`RATE_LIMIT_LOGIN_PER_MIN=5 RATE_LIMIT_REGISTER_PER_MIN=5 RATE_LIMIT_SUPPORT_PER_MIN=5`) and run `node scripts/test-ratelimit.js <BASE_URL>`. Requires `JWT_SECRET` in env so the script can sign short-lived test tokens without creating database users.
 
 ## Design Answers
@@ -499,7 +503,7 @@ Executed against Render with `ORDERS=300`, `RIDERS=100`, `DURATION_SECONDS=120`:
 
 ### Known Limitations
 
-- **Bonus features not built:** route batching (2 orders per rider) and surge-aware dispatch are not implemented. Rate limiting is implemented and tested locally (not yet verified live).
+- **Bonus features not built:** route batching (2 orders per rider) and surge-aware dispatch are not implemented. Rate limiting is verified live (commit `35fef5e`).
 - **`POST /api/eval/actors` has no auth:** keep `ENABLE_EVAL_HOOKS=false` outside evaluation. All eval riders and restaurants share exact `near.{lat,lng}` coordinates, and Redis GEO is populated after Postgres `COMMIT` (a Redis outage leaves DB actors committed with no geo entry).
 - **Lazy `riders:geo` pruning:** riders whose 60s `rider:seen:<id>` key expires remain in `riders:geo` until a nearby query covers their area or they ping again.
 - **`PAYMENT_WEBHOOK_SECRET` optional at boot:** the server starts without it and returns `503 WEBHOOK_SECRET_NOT_CONFIGURED` on webhook calls until configured.
