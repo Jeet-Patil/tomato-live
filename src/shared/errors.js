@@ -27,6 +27,10 @@ export class AppError extends Error {
     return new AppError(409, code, message, details);
   }
 
+  static tooManyRequests(message = 'Too many requests', code = 'RATE_LIMITED', details = null) {
+    return new AppError(429, code, message, details);
+  }
+
   static serviceUnavailable(message, code = 'SERVICE_UNAVAILABLE', details = null) {
     return new AppError(503, code, message, details);
   }

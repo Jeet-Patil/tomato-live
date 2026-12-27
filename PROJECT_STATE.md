@@ -21,8 +21,8 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - `src/config/env.js` — Loads `.env` via `dotenv/config` and validates env vars with Zod.
 - `src/db/` — `postgres.js` (lazy `pg.Pool`), `redis.js` (lazy fail-fast `ioredis`, single-flight `ensureRedisConnected`, timeout helper, BullMQ factory), `migrate.js`, `seed.js`, `migrations/001_initial_schema.sql`, `migrations/002_add_order_items.sql`.
 - `src/routes/health.js` — On-demand `GET /health` checking Postgres (`SELECT 1`) and Redis (`PING`).
-- `src/shared/` — `errors.js` (`AppError`, `{ error: { code, message, details } }`), `errorHandler.js`, `validate.js` (`validateBody`, `validateParams`).
-- `src/modules/auth/` — Register/login routes, Zod schemas, bcrypt/JWT service, `authenticate` & `requireRole` middleware.
+- `src/shared/` — `errors.js` (`AppError`, `{ error: { code, message, details } }`), `errorHandler.js`, `validate.js` (`validateBody`, `validateParams`), `rateLimit.js` (fixed-window Redis Lua rate limiter, fail-open 500ms timeout, `CF-Connecting-IP` with `req.ip` fallback).
+- `src/modules/auth/` — Register/login routes (rate limited before validation), Zod schemas, bcrypt/JWT service, `authenticate` & `requireRole` middleware.
 - `src/modules/riders/` — `GET /api/riders/:id/offers`, `POST /api/riders/:id/location` (Redis-only, `rider` own `:id`, 503 fail-fast), `POST /api/riders/:id/offers/:offerId/accept` (transactional `order → offer → rider` locks, `clock_timestamp()` expiry check, idempotent replay), schemas/service, and `riderLocation.store.js` (atomic `MULTI/EXEC` Redis GEO + 60s TTL + `PUBLISH rider:<id>:location`, `getRiderLocation`, atomic Lua `findNearbyOnlineRiders` with stale pruning).
 - `src/modules/eval/` — `POST /api/eval/actors` route/schema/service (mounted only when `ENABLE_EVAL_HOOKS=true`).
 - `src/modules/dispatch/` — `queue.js` (non-blocking BullMQ producer on queue `dispatch`, single-flight ready handshake, unique `dispatch-<orderId>-<uuid>` jobs, deduplicated `retry-<orderId>` & `timeout-<offerId>` jobs with `removeOnComplete`/`removeOnFail`, stale-job cleanup, failure recovery hook), `dispatch.service.js` (`dispatchOrder`, `expireOfferIfOverdue`, `recoverPendingDispatch` with 1h cutoff), and `worker.js` (in-process BullMQ worker processing offers, timeouts, retries via `moveToDelayed`/`DelayedError`, and demand-driven recovery sweep).
@@ -42,6 +42,7 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - `src/modules/docs/` — OpenAPI 3.0.3 specification and Swagger UI routes: `openapi.js` (pure JS object covering all 15 mounted API endpoints, relative server URL `/`, Bearer & `?access_token=` auth, `Idempotency-Key`, `X-Signature` HMAC format, SSE event payloads, conditional `/api/eval/actors` note, no DB/Redis/secret imports) and `docs.routes.js` (serves `/docs` with trailing-slash redirect for asset resolution and `/openapi.json` without auth).
 - `scripts/test-docs.js` — OpenAPI docs verification script (takes `BASE_URL`): verifies `/docs`, `/docs/swagger-ui-init.js`, `/docs/swagger-ui.css`, and `/openapi.json` load without auth, validates OpenAPI 3 structure and `$ref`s, checks exact route/method parity against `src/app.js` and `*.routes.js`, checks contract details, and verifies no real secret literals appear.
 - `scripts/simulate.js` — G2 load/concurrency simulator (`npm run simulate`, env: `BASE_URL`, `PAYMENT_WEBHOOK_SECRET`, `ORDERS=200`, `RIDERS=100`, `DURATION_SECONDS=120`, `MAX_RUNTIME_SECONDS=420`): public API only (eval hook for actors), moving riders (5s pings, 2s offer polls, pickup/deliver delays), bounded concurrency, request timeouts, 10s progress lines, 60s stall abort, guaranteed report on all exit paths including Ctrl+C, verifies zero double accepts/multi-rider orders/capacity breaches/5xx.
+- `scripts/test-ratelimit.js` — Rate limit verification script (takes `BASE_URL`, requires `JWT_SECRET`, expects all three limits set to `5`): verifies header countdown, `429 RATE_LIMITED` + `Retry-After`, separate route/user counters, 401/403 bypass on `/support/ask`, `X-Forwarded-For` ignored, invalid `CF-Connecting-IP` fallback, and unlimited routes have no rate limit headers.
 
 ## 4. Decisions and Reasons
 - **`GET /ping` never touches DB or Redis:** Safe for Render health checks / uptime pings so Neon can scale to zero.
@@ -57,6 +58,7 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 - **Safe offer acceptance & global lock ordering:** `dispatchOrder()`, `acceptOffer()`, and `transitionOrderStatus()` all lock rows in the order `orders → offers → riders` (preventing deadlocks). `acceptOffer()` returns `404 OFFER_NOT_FOUND` for missing or other riders' offers, returns the same `200` idempotently if already `ACCEPTED` by this rider, checks offer expiry against `clock_timestamp()` after holding all three locks (so late accepts fail with `409 OFFER_EXPIRED` even before the timeout job runs), keeps `orders.status = READY`, increments `active_load`, and relies on terminal `DELIVERED`/`CANCELLED` transitions under `FOR UPDATE` to release the slot exactly once.
 - **Payment webhook raw body & replay behavior:** `/api/payments` mounts before `express.json()` and uses `express.raw({ type: '*/*' })` to verify constant-time `HMAC-SHA256(secret, "<t>.<raw body>")` (300s window; `503` if secret unset). Duplicate `event_id` replays return `409 DUPLICATE_EVENT` with no changes; `AMOUNT_MISMATCH` (`400`) rolls back so retries succeed.
 - **Race-free rider locations & fail-fast Redis:** `src/db/redis.js` uses `enableOfflineQueue: false`, `connectTimeout: 2000`, `maxRetriesPerRequest: 1`, single-flight `ensureRedisConnected()`, and a 2s operation timeout so outages return `503 LOCATION_STORE_UNAVAILABLE` immediately instead of hanging. `setRiderLocations()` uses atomic `MULTI/EXEC` (one round trip) and `findNearbyOnlineRiders()` uses an atomic Redis Lua script (`GEOSEARCH` + `EXISTS rider:seen:<id>` + batched `ZREM`) so stale pruning can never delete a rider who just pinged again.
+- **Per-route fail-open rate limiting:** `src/shared/rateLimit.js` applies a fixed 60s atomic Lua counter (`INCR`, `PEXPIRE` if no TTL, return `{ count, pttl }`) under `ratelimit:<route>:<ip or userId>` to `POST /api/auth/login` (100/min/IP), `POST /api/auth/register` (60/min/IP), and `POST /api/support/ask` (60/min/user ID after `authenticate`/`requireRole`), before body validation. Uses `CF-Connecting-IP` when valid (`net.isIP`), else `req.ip` (no `trust proxy`, never reads `X-Forwarded-For`). Fails open after a 500ms timeout covering both connect and script execution, logging a warning with no IPs, user IDs, or secrets. Sets `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, and on `429 RATE_LIMITED` sets `Retry-After` and `details.retryAfterSeconds`.
 
 ## 5. Database (`001_initial_schema.sql`, `002_add_order_items.sql` — migrations run)
 - `users` — `id` (UUID PK), `email` (UNIQUE), `password_hash`, `name`, `role` (`CHECK` in `customer|restaurant|rider|admin`), timestamps.
@@ -75,8 +77,8 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 | GET | `/docs` | None | verified live (`test-docs.js` 5/5, commit `0a90978`) |
 | GET | `/openapi.json` | None | verified live (`test-docs.js` 5/5, commit `0a90978`) |
 | GET | `/health` | None | verified live (checks Postgres + Redis) |
-| POST | `/api/auth/register` | None (rejects `admin`) | verified live |
-| POST | `/api/auth/login` | None | verified live |
+| POST | `/api/auth/register` | None (rejects `admin`; 60/min/IP) | verified live (rate limit tested locally) |
+| POST | `/api/auth/login` | None (100/min/IP) | verified live (rate limit tested locally) |
 | POST | `/api/eval/actors` | None (only if `ENABLE_EVAL_HOOKS=true`) | verified live (`201`) |
 | POST | `/api/orders` | Bearer JWT (`customer`) + `Idempotency-Key` | verified live |
 | GET | `/api/orders/:id` | Bearer JWT (owner customer, restaurant, assigned rider, or `admin`) | verified live |
@@ -87,7 +89,7 @@ Reference snapshot for new chats. Keep accurate and concise; do not store secret
 | POST | `/api/riders/:id/offers/:offerId/accept` | Bearer JWT (`rider` own `:id` only) | verified live |
 | GET | `/api/orders/:id/track` | Bearer JWT or `?access_token=` (same access rules as `GET /api/orders/:id`) | verified live |
 
-| POST | `/api/support/ask` | Bearer JWT (`customer` or `admin`) | verified live (`test-support.js` 18/18 on Render, commit `6dd2455`) |
+| POST | `/api/support/ask` | Bearer JWT (`customer` or `admin`; 60/min/user) | verified live (`test-support.js` 18/18 on Render, commit `6dd2455`; rate limit tested locally) |
 | GET | `/api/support/delays` | Bearer JWT (`admin` only) | verified live (`test-support.js` 18/18 on Render, commit `6dd2455`) |
 
 ## 7. Feature Status
@@ -105,7 +107,8 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 | Docs | OpenAPI 3.0.3 spec (`/openapi.json`) & Swagger UI (`/docs`) | verified live (`scripts/test-docs.js` 5/5, commit `0a90978`) |
 | G1 | Integration tests for dispatch races (`scripts/test-dispatch.js`, `scripts/test-accept.js`; `test-accept.js` passed live, `test-dispatch.js` tested locally) | tested locally |
 | G2 | Simulator script (`scripts/simulate.js`, `npm run simulate`; 200 orders/100 riders default) | verified live (commit `237a57d`; Render `ORDERS=300 RIDERS=100 DURATION_SECONDS=120`, run `0ef23719`: 300/300 delivered, 0 double assignments, 0 capacity breaches, 0 5xx, READY-to-offer p50 `1082ms` / p95 `2050ms`, READY-to-accept p95 `2246ms`) |
-| Bonus | Batching (2 orders/route), surge-aware dispatch, rate limiting | not started |
+| Bonus | Rate limiting (`POST /api/auth/login`, `POST /api/auth/register`, `POST /api/support/ask`) | tested locally |
+| Bonus | Batching (2 orders/route), surge-aware dispatch | not started |
 
 ## 8. Environment Variable Names Only
 - `NODE_ENV`, `HOST`, `PORT`
@@ -113,6 +116,7 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 - `JWT_SECRET`, `JWT_EXPIRES_IN`
 - `PAYMENT_WEBHOOK_SECRET`
 - `ENABLE_EVAL_HOOKS`
+- `RATE_LIMIT_ENABLED`, `RATE_LIMIT_LOGIN_PER_MIN`, `RATE_LIMIT_REGISTER_PER_MIN`, `RATE_LIMIT_SUPPORT_PER_MIN`
 - `GEMINI_API_KEY` (optional), `GEMINI_MODEL` (optional, default `gemini-3.5-flash-lite`)
 - `SEED_ADMIN_EMAIL`, `SEED_ADMIN_PASSWORD`, `SEED_DEMO_PASSWORD`
 
@@ -127,9 +131,10 @@ Allowed values: `not started`, `written`, `tested locally`, `verified live`.
 - **`NUMERIC(12,2)` returned as string by `pg`:** Serialize `total`/`amount` explicitly when building order/payment responses (`BRIEF.md` expects order JSON to include `id`, `status`, `total`).
 - **No `updated_at` trigger:** Queries must explicitly set `updated_at = NOW()`.
 - **Default `pg.Pool` size & sequential DB round-trips (local RTT only; not reproduced on Render):** `src/db/postgres.js` omits `max` (defaults to `10` connections shared by API + BullMQ worker `concurrency: 5`). In local runs against remote Neon Singapore, `GET /api/riders/:id/offers`, `dispatchOrder()`, and `acceptOffer()` saturated the pool (`READY-to-offer` p50 `19.4s`, 74 unassigned at drain timeout). That backlog did not reproduce in-region on Render (run `0ef23719`: 300/300 delivered, `READY-to-offer` p50 `1082ms` / p95 `2050ms`, `READY-to-accept` p95 `2246ms`), so no dispatch change was made.
-- **No automated test runner wiring:** `package.json` `"test"` script exits 1 and `"main"` is still `"index.js"` (`scripts/test-orders.js`, `scripts/test-status.js`, `scripts/test-payments.js`, `scripts/test-locations.js`, `scripts/test-dispatch.js`, `scripts/test-accept.js`, `scripts/test-eta.js`, `scripts/test-tracking.js`, `scripts/test-support.js`, `scripts/test-docs.js`, and `scripts/simulate.js` exist for manual/CI runs against a running server). `README.md` is written and verified locally.
+- **No automated test runner wiring:** `package.json` `"test"` script exits 1 and `"main"` is still `"index.js"` (`scripts/test-orders.js`, `scripts/test-status.js`, `scripts/test-payments.js`, `scripts/test-locations.js`, `scripts/test-dispatch.js`, `scripts/test-accept.js`, `scripts/test-eta.js`, `scripts/test-tracking.js`, `scripts/test-support.js`, `scripts/test-docs.js`, `scripts/test-ratelimit.js`, and `scripts/simulate.js` exist for manual/CI runs against a running server). `README.md` is written and verified locally.
+- **Rate limiting trade-offs:** fixed 60s window allows ~2× burst across a window boundary; fails open when Redis is unavailable (>500ms or error); `CF-Connecting-IP` is safe only behind a proxy that sets that header; generous defaults only slightly slow password guessing.
 - **Startup bcrypt cost:** `auth.service.js` runs `bcrypt.hashSync` once at module load for `DUMMY_PASSWORD_HASH`.
 - **Dispatch worker persistent connection:** Uses a dedicated Redis blocking connection on the free tier; recovery sweeps run only while orders (`READY` ≤ 1 hour, no rider) or `PENDING` offers exist.
 
 ## 10. Next Task
-Final submission checks.
+Deploy rate limiting changes, verify live (including `/docs`, `/openapi.json`, and `X-RateLimit-*` headers), and run final submission checks.

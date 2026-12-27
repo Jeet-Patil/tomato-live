@@ -1,10 +1,13 @@
 import 'dotenv/config';
 import { z } from 'zod';
 
-const booleanString = z
-  .enum(['true', 'false', '1', '0'])
-  .default('false')
-  .transform((value) => value === 'true' || value === '1');
+const booleanString = (defaultValue = 'false') =>
+  z
+    .enum(['true', 'false', '1', '0'])
+    .default(defaultValue)
+    .transform((value) => value === 'true' || value === '1');
+
+const positiveInt = (defaultValue) => z.coerce.number().int().positive().default(defaultValue);
 
 const envSchema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -15,7 +18,11 @@ const envSchema = z.object({
   JWT_SECRET: z.string().min(16, 'JWT_SECRET must be at least 16 characters'),
   JWT_EXPIRES_IN: z.string().min(1).default('24h'),
   PAYMENT_WEBHOOK_SECRET: z.string().min(1).optional(),
-  ENABLE_EVAL_HOOKS: booleanString,
+  ENABLE_EVAL_HOOKS: booleanString('false'),
+  RATE_LIMIT_ENABLED: booleanString('true'),
+  RATE_LIMIT_LOGIN_PER_MIN: positiveInt(100),
+  RATE_LIMIT_REGISTER_PER_MIN: positiveInt(60),
+  RATE_LIMIT_SUPPORT_PER_MIN: positiveInt(60),
   GEMINI_API_KEY: z.preprocess(
     (value) => (typeof value === 'string' && value.trim() === '' ? undefined : value),
     z.string().min(1).optional(),

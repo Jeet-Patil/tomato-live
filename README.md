@@ -52,7 +52,7 @@ src/
   config/env.js          dotenv loading and Zod environment validation
   db/                    pg Pool, ioredis clients/helpers, migrate.js, seed.js, migrations/
   routes/health.js       GET /health readiness check (Postgres + Redis)
-  shared/                AppError, error envelope formatter, errorHandler, Zod middleware
+  shared/                AppError, error envelope formatter, errorHandler, Zod middleware, Redis rate limiter
   modules/
     auth/                Registration, login, bcrypt/JWT helpers, authenticate/requireRole
     docs/                OpenAPI 3.0.3 spec (/openapi.json) and Swagger UI (/docs)
@@ -98,6 +98,10 @@ All variables are validated at startup in `src/config/env.js`. Do not commit `.e
 | `JWT_EXPIRES_IN` | Optional | `24h` | JWT expiry passed to `jsonwebtoken` |
 | `PAYMENT_WEBHOOK_SECRET` | Optional | — | HMAC-SHA256 secret for `POST /api/payments/webhook` (webhook returns `503 WEBHOOK_SECRET_NOT_CONFIGURED` if unset) |
 | `ENABLE_EVAL_HOOKS` | Optional | `false` | `true`/`false`/`1`/`0`; mounts unauthenticated `POST /api/eval/actors` when enabled |
+| `RATE_LIMIT_ENABLED` | Optional | `true` | `true`/`false`/`1`/`0`; enables fixed-window Redis rate limiting on auth and AI support routes |
+| `RATE_LIMIT_LOGIN_PER_MIN` | Optional | `100` | Positive integer; max `POST /api/auth/login` requests per 60s window per client IP |
+| `RATE_LIMIT_REGISTER_PER_MIN` | Optional | `60` | Positive integer; max `POST /api/auth/register` requests per 60s window per client IP |
+| `RATE_LIMIT_SUPPORT_PER_MIN` | Optional | `60` | Positive integer; max `POST /api/support/ask` requests per 60s window per authenticated user ID |
 | `GEMINI_API_KEY` | Optional | — | Enables Gemini tool-calling for `POST /api/support/ask` (blank treated as unset; falls back to templates) |
 | `GEMINI_MODEL` | Optional | `gemini-3.5-flash-lite` | Gemini model name for AI support |
 | `SEED_ADMIN_EMAIL` | Optional | `admin@tomato.local` | Admin email created by `npm run seed` |
@@ -390,6 +394,26 @@ All non-2xx responses use one JSON envelope (`src/shared/errors.js`):
 }
 ```
 
+## Rate Limiting
+
+Implemented in `src/shared/rateLimit.js` using the shared `ioredis` client and one atomic Lua script (`INCR`, `PEXPIRE` when no TTL is set, return `{ count, pttl }`). Keys follow `ratelimit:<route>:<ip or userId>` (`login`, `register`, `support`).
+
+| Route | Default Limit | Counted Per | Middleware Position |
+| --- | --- | --- | --- |
+| `POST /api/auth/login` | `100` / 60s | Client IP | Before body validation |
+| `POST /api/auth/register` | `60` / 60s | Client IP | Before body validation |
+| `POST /api/support/ask` | `60` / 60s | Authenticated user ID | After `authenticate` and `requireRole`, before body validation |
+
+No other routes are rate limited (including `/api/support/delays`, orders, riders, offers, payments, tracking, eval, docs, `/health`, and `/ping`).
+
+- **Environment variables:** `RATE_LIMIT_ENABLED` (default `true`; accepts `true`, `false`, `1`, `0`), `RATE_LIMIT_LOGIN_PER_MIN` (`100`), `RATE_LIMIT_REGISTER_PER_MIN` (`60`), and `RATE_LIMIT_SUPPORT_PER_MIN` (`60`) — positive integers validated in `src/config/env.js`.
+- **Fixed window behaviour:** uses a fixed 60-second window, so a short burst across a window boundary can reach about twice the configured limit.
+- **Fail-open:** if Redis errors or the full check (including connecting) takes over 500ms, the request is allowed through without rate limit headers and a short warning is logged (with no IPs, user IDs, or secrets).
+- **Client IP:** uses `CF-Connecting-IP` when it is a single valid IP (`net.isIP`), otherwise falls back to `req.ip` (`trust proxy` is not enabled and `X-Forwarded-For` is never read). This is safe only behind a proxy that sets `CF-Connecting-IP`.
+- **Purpose:** the defaults are deliberately generous so automated test runs stay comfortably below them; they only slightly slow password guessing.
+- **Headers & 429 response:** limited routes return `X-RateLimit-Limit`, `X-RateLimit-Remaining`, and `X-RateLimit-Reset` (seconds). Requests over the limit return `429` with `Retry-After` and `{ "error": { "code": "RATE_LIMITED", "message": "...", "details": { "retryAfterSeconds": <seconds> } } }`.
+- **Testing:** start a local server with all three limits set to `5` (`RATE_LIMIT_LOGIN_PER_MIN=5 RATE_LIMIT_REGISTER_PER_MIN=5 RATE_LIMIT_SUPPORT_PER_MIN=5`) and run `node scripts/test-ratelimit.js <BASE_URL>`. Requires `JWT_SECRET` in env so the script can sign short-lived test tokens without creating database users.
+
 ## Design Answers
 
 ### How double assignment and over-capacity are prevented
@@ -448,6 +472,7 @@ No test runner is wired up in `package.json`. Run the scripts directly against a
 | `scripts/test-accept.js` | `node scripts/test-accept.js <BASE_URL>` | `BASE_URL`, `SEED_ADMIN_PASSWORD`, optional `SEED_ADMIN_EMAIL`, `PAYMENT_WEBHOOK_SECRET`, `DATABASE_URL`/`REDIS_URL` (local) | Happy path, 10 parallel idempotent accepts, overdue/30s late accept, accept-vs-cancel race, 20 parallel orders across 6 riders |
 | `scripts/test-tracking.js` | `node scripts/test-tracking.js <BASE_URL>` | `BASE_URL`, `SEED_ADMIN_PASSWORD`, optional `SEED_ADMIN_EMAIL`, `PAYMENT_WEBHOOK_SECRET`, `REDIS_URL` (local) | SSE auth/errors, header & query token, live location/ETA, rider isolation, cancel/terminal streams, 60s stale/recovery |
 | `scripts/test-support.js` | `node scripts/test-support.js <BASE_URL>` | `BASE_URL`, `SEED_ADMIN_PASSWORD`, optional `SEED_ADMIN_EMAIL`, `PAYMENT_WEBHOOK_SECRET`, `GEMINI_API_KEY`, `DATABASE_URL` (local) | Delay boundaries, templates, output guard, fake Gemini contracts/fallbacks, API lifecycle, `/delays`, Gemini smoke test |
+| `scripts/test-ratelimit.js` | `node scripts/test-ratelimit.js <BASE_URL>` | `BASE_URL`, `JWT_SECRET`, optional `TEST_RATE_LIMIT` (`5`) | Header countdown, `429 RATE_LIMITED` + `Retry-After`, separate route/user counters, `X-Forwarded-For` ignored, invalid `CF-Connecting-IP` fallback, unlimited routes (run against server with all three limits set to `5`) |
 | `scripts/simulate.js` | `npm run simulate` | `PAYMENT_WEBHOOK_SECRET` (required), `BASE_URL`, `ORDERS` (200), `RIDERS` (100), `DURATION_SECONDS` (120), `MAX_RUNTIME_SECONDS` (420) | Moving riders (5s pings, 2s offer polls), bounded concurrency, stall abort, invariant verification |
 
 ### Live Simulator Result (`run 0ef23719`)
@@ -474,7 +499,7 @@ Executed against Render with `ORDERS=300`, `RIDERS=100`, `DURATION_SECONDS=120`:
 
 ### Known Limitations
 
-- **Bonus features not built:** route batching (2 orders per rider), surge-aware dispatch, and rate limiting are not implemented.
+- **Bonus features not built:** route batching (2 orders per rider) and surge-aware dispatch are not implemented. Rate limiting is implemented and tested locally (not yet verified live).
 - **`POST /api/eval/actors` has no auth:** keep `ENABLE_EVAL_HOOKS=false` outside evaluation. All eval riders and restaurants share exact `near.{lat,lng}` coordinates, and Redis GEO is populated after Postgres `COMMIT` (a Redis outage leaves DB actors committed with no geo entry).
 - **Lazy `riders:geo` pruning:** riders whose 60s `rider:seen:<id>` key expires remain in `riders:geo` until a nearby query covers their area or they ping again.
 - **`PAYMENT_WEBHOOK_SECRET` optional at boot:** the server starts without it and returns `503 WEBHOOK_SECRET_NOT_CONFIGURED` on webhook calls until configured.

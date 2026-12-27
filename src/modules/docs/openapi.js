@@ -64,6 +64,48 @@ const commonForbiddenError = errorResponse(
   },
 );
 
+const rateLimitHeaders = {
+  'X-RateLimit-Limit': {
+    description: 'Maximum requests allowed in the fixed 60-second window for this route.',
+    schema: { type: 'integer', example: 100 },
+  },
+  'X-RateLimit-Remaining': {
+    description: 'Requests remaining in the current 60-second window (clamped at 0).',
+    schema: { type: 'integer', example: 99 },
+  },
+  'X-RateLimit-Reset': {
+    description: 'Seconds until the current 60-second window resets (minimum 1).',
+    schema: { type: 'integer', example: 60 },
+  },
+};
+
+function withRateLimitHeaders(response, headers = rateLimitHeaders) {
+  return {
+    ...response,
+    headers: {
+      ...(response.headers || {}),
+      ...headers,
+    },
+  };
+}
+
+const commonRateLimitedError = withRateLimitHeaders(
+  errorResponse('Rate limit exceeded for the current 60-second fixed window', {
+    rateLimited: errorExample(
+      'RATE_LIMITED',
+      'Too many requests. Please try again later.',
+      { retryAfterSeconds: 42 },
+    ),
+  }),
+  {
+    ...rateLimitHeaders,
+    'Retry-After': {
+      description: 'Seconds to wait before retrying (matches X-RateLimit-Reset and error.details.retryAfterSeconds).',
+      schema: { type: 'integer', example: 42 },
+    },
+  },
+);
+
 export const openapiSpec = {
   openapi: '3.0.3',
   info: {
@@ -164,6 +206,7 @@ export const openapiSpec = {
           'Public registration supports roles `customer` (default), `restaurant`, and `rider`.',
           '`admin` cannot be created through this endpoint.',
           'When `role` is `restaurant`, `name`, `lat`, and `lng` are required.',
+          'Rate limited (before body validation) to 60 requests / 60s fixed window per client IP by default (`RATE_LIMIT_REGISTER_PER_MIN`). Returns `X-RateLimit-*` headers when `RATE_LIMIT_ENABLED=true` and Redis is reachable.',
         ].join('\n\n'),
         security: [],
         requestBody: {
@@ -206,7 +249,7 @@ export const openapiSpec = {
           },
         },
         responses: {
-          201: {
+          201: withRateLimitHeaders({
             description: 'Account created and access token issued',
             content: {
               'application/json': {
@@ -222,15 +265,18 @@ export const openapiSpec = {
                 },
               },
             },
-          },
-          400: commonValidationError,
-          409: errorResponse('Email address is already registered', {
-            emailTaken: errorExample(
-              'EMAIL_TAKEN',
-              'An account with this email already exists',
-              null,
-            ),
           }),
+          400: withRateLimitHeaders(commonValidationError),
+          409: withRateLimitHeaders(
+            errorResponse('Email address is already registered', {
+              emailTaken: errorExample(
+                'EMAIL_TAKEN',
+                'An account with this email already exists',
+                null,
+              ),
+            }),
+          ),
+          429: commonRateLimitedError,
         },
       },
     },
@@ -239,8 +285,10 @@ export const openapiSpec = {
         tags: ['Auth'],
         operationId: 'loginUser',
         summary: 'Authenticate and obtain a Bearer JWT',
-        description:
+        description: [
           'Verifies credentials and returns an HS256 JWT containing `sub`, `role`, `email`, plus `rider_id` or `restaurant_id` when applicable.',
+          'Rate limited (before body validation) to 100 requests / 60s fixed window per client IP by default (`RATE_LIMIT_LOGIN_PER_MIN`). Returns `X-RateLimit-*` headers when `RATE_LIMIT_ENABLED=true` and Redis is reachable.',
+        ].join('\n\n'),
         security: [],
         requestBody: {
           required: true,
@@ -255,7 +303,7 @@ export const openapiSpec = {
           },
         },
         responses: {
-          200: {
+          200: withRateLimitHeaders({
             description: 'Authenticated successfully',
             content: {
               'application/json': {
@@ -272,15 +320,18 @@ export const openapiSpec = {
                 },
               },
             },
-          },
-          400: commonValidationError,
-          401: errorResponse('Invalid email or password', {
-            invalidCredentials: errorExample(
-              'INVALID_CREDENTIALS',
-              'Invalid email or password',
-              null,
-            ),
           }),
+          400: withRateLimitHeaders(commonValidationError),
+          401: withRateLimitHeaders(
+            errorResponse('Invalid email or password', {
+              invalidCredentials: errorExample(
+                'INVALID_CREDENTIALS',
+                'Invalid email or password',
+                null,
+              ),
+            }),
+          ),
+          429: commonRateLimitedError,
         },
       },
     },
@@ -977,6 +1028,7 @@ export const openapiSpec = {
           '- For `admin`, `order_id` is required (else `400 ORDER_ID_REQUIRED`).',
           '- Ownership/access rules match `GET /api/orders/{id}` and are checked **before** invoking Gemini.',
           '- Uses Gemini tool-calling (`getOrderStatus`, `getOrderTimeline`, `getRiderEta`, `getDelayReason`) with a 6s timeout and output guard, falling back to fact-grounded templates (`source: "template"`) when unavailable or rejected.',
+          '- Rate limited (after `authenticate` and `requireRole`, before body validation) to 60 requests / 60s fixed window per authenticated user ID by default (`RATE_LIMIT_SUPPORT_PER_MIN`). `X-RateLimit-*` headers are returned after auth/role checks pass when `RATE_LIMIT_ENABLED=true` and Redis is reachable.',
         ].join('\n'),
         security: [{ bearerAuth: [] }],
         requestBody: {
@@ -992,30 +1044,35 @@ export const openapiSpec = {
           },
         },
         responses: {
-          200: {
+          200: withRateLimitHeaders({
             description: 'Grounded answer with supporting order facts and delay classification',
             content: {
               'application/json': {
                 schema: { $ref: '#/components/schemas/SupportAskResponse' },
               },
             },
-          },
-          400: errorResponse('Validation error, malformed JSON, or missing order_id for admin', {
-            orderIdRequired: errorExample(
-              'ORDER_ID_REQUIRED',
-              'order_id is required when an admin queries support',
-              null,
-            ),
-            validationError: errorExample('VALIDATION_ERROR', 'Request validation failed', [
-              { path: 'question', message: 'question must be 1-500 characters', code: 'too_small' },
-            ]),
-            invalidJson: errorExample('INVALID_JSON', 'Malformed JSON request body', null),
           }),
+          400: withRateLimitHeaders(
+            errorResponse('Validation error, malformed JSON, or missing order_id for admin', {
+              orderIdRequired: errorExample(
+                'ORDER_ID_REQUIRED',
+                'order_id is required when an admin queries support',
+                null,
+              ),
+              validationError: errorExample('VALIDATION_ERROR', 'Request validation failed', [
+                { path: 'question', message: 'question must be 1-500 characters', code: 'too_small' },
+              ]),
+              invalidJson: errorExample('INVALID_JSON', 'Malformed JSON request body', null),
+            }),
+          ),
           401: commonUnauthorizedError,
           403: commonForbiddenError,
-          404: errorResponse('Order not found (or customer has no orders when order_id is omitted)', {
-            notFound: errorExample('ORDER_NOT_FOUND', 'Order not found', null),
-          }),
+          404: withRateLimitHeaders(
+            errorResponse('Order not found (or customer has no orders when order_id is omitted)', {
+              notFound: errorExample('ORDER_NOT_FOUND', 'Order not found', null),
+            }),
+          ),
+          429: commonRateLimitedError,
         },
       },
     },
